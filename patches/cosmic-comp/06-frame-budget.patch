@@ -1,0 +1,225 @@
+diff --git a/src/backend/kms/surface/mod.rs b/src/backend/kms/surface/mod.rs
+index 5fd3f293..0362df02 100644
+--- a/src/backend/kms/surface/mod.rs
++++ b/src/backend/kms/surface/mod.rs
+@@ -1188,19 +1188,24 @@ impl SurfaceThreadState {
+                 self.timings.refresh_interval(),
+                 vrr,
+             );
+-        let mut elements = output_elements(
+-            Some(&render_node),
+-            &mut renderer,
+-            &self.shell,
+-            frame_time,
+-            now,
+-            self.mirroring.as_ref().unwrap_or(&self.output),
+-            CursorMode::All,
+-            #[cfg(not(feature = "debug"))]
+-            None,
+-            #[cfg(feature = "debug")]
+-            Some((&self.egui, &self.timings)),
+-            Some(self.target_node),
++        let mut elements = crate::backend::render::wayland::blur_effect::with_budget(
++            self.timings.reduce_effects() && !vrr,
++            || {
++                output_elements(
++                    Some(&render_node),
++                    &mut renderer,
++                    &self.shell,
++                    frame_time,
++                    now,
++                    self.mirroring.as_ref().unwrap_or(&self.output),
++                    CursorMode::All,
++                    #[cfg(not(feature = "debug"))]
++                    None,
++                    #[cfg(feature = "debug")]
++                    Some((&self.egui, &self.timings)),
++                    Some(self.target_node),
++                )
++            },
+         )
+         .map_err(|err| {
+             anyhow::format_err!("Failed to accumulate elements for rendering: {:?}", err)
+diff --git a/src/backend/kms/surface/timings.rs b/src/backend/kms/surface/timings.rs
+index c7eccc85..d18aa7d4 100644
+--- a/src/backend/kms/surface/timings.rs
++++ b/src/backend/kms/surface/timings.rs
+@@ -16,6 +16,7 @@ pub struct Timings {
+     vendor: Option<u32>,
+     stats: Option<FrameStats>,
+     extra_margin: Duration,
++    budget: FrameBudget,
+ 
+     pub pending_frame: Option<PendingFrame>,
+     pub previous_frames: VecDeque<Frame>,
+@@ -53,7 +54,58 @@ impl Frame {
+     }
+ }
+ 
++#[derive(Default, Debug)]
++struct FrameBudget {
++    reduced: bool,
++    streak: u8,
++}
++
++impl FrameBudget {
++    fn observe(&mut self, interval: Duration, work: Duration, missed: bool) {
++        if interval.is_zero() {
++            return;
++        }
++        // Require sustained pressure, then a longer run with ample headroom.
++        let (qualifies, count) = if self.reduced {
++            (!missed && work <= interval / 2, 30)
++        } else {
++            (missed || work >= interval.mul_f32(0.75), 3)
++        };
++        self.streak = if qualifies { self.streak + 1 } else { 0 };
++        if self.streak >= count {
++            self.reduced = !self.reduced;
++            self.streak = 0;
++        }
++    }
++}
++
++#[test]
++fn budget_tracks_refresh_and_recovers() {
++    let ms = Duration::from_millis;
++    for interval in [ms(10), Duration::from_nanos(16_666_667)] {
++        let mut b = FrameBudget::default();
++        for _ in 0..3 {
++            b.observe(interval, ms(8), false);
++        }
++        assert_eq!(b.reduced, interval == ms(10));
++        for _ in 0..3 {
++            b.observe(interval, ms(2), true);
++        }
++        assert!(b.reduced);
++        for _ in 0..29 {
++            b.observe(interval, ms(3), false);
++        }
++        assert!(b.reduced);
++        b.observe(interval, ms(3), false);
++        assert!(!b.reduced);
++    }
++}
++
+ impl Timings {
++    pub fn reduce_effects(&self) -> bool {
++        self.budget.reduced
++    }
++
+     const CLEANUP: usize = 360;
+ 
+     pub fn new(
+@@ -94,6 +146,7 @@ impl Timings {
+             stats: tracing::enabled!(tracing::Level::INFO).then(FrameStats::default),
+ 
+             extra_margin: Duration::ZERO,
++            budget: FrameBudget::default(),
+             pending_frame: None,
+             previous_frames: VecDeque::new(),
+         }
+@@ -113,6 +166,7 @@ impl Timings {
+ 
+         self.previous_frames.clear();
+         self.extra_margin = Duration::ZERO;
++        self.budget = FrameBudget::default();
+         if let Some(stats) = &mut self.stats {
+             *stats = FrameStats::default();
+         }
+@@ -127,6 +181,7 @@ impl Timings {
+     pub fn set_vrr(&mut self, vrr: bool) {
+         if vrr != self.vrr {
+             self.extra_margin = Duration::ZERO;
++            self.budget = FrameBudget::default();
+         }
+         self.vrr = vrr;
+     }
+@@ -190,6 +245,10 @@ impl Timings {
+                 stats.max_start_lag = stats.max_start_lag.max(start_lag);
+                 stats.record(output, &new_frame, target, interval);
+             }
++            if !self.vrr && self.vendor != Some(0x10de) && !target.is_zero() {
++                let late = Duration::from(value).saturating_sub(target) > interval / 2;
++                self.budget.observe(interval, new_frame.submit_time(), late);
++            }
+             self.update_margin(
+                 target,
+                 value.into(),
+@@ -576,6 +635,7 @@ mod tests {
+             vendor: None,
+             stats: None,
+             extra_margin: Duration::ZERO,
++            budget: FrameBudget::default(),
+             pending_frame: None,
+             previous_frames: VecDeque::new(),
+         }
+diff --git a/src/backend/render/wayland/blur_effect.rs b/src/backend/render/wayland/blur_effect.rs
+index b265bef8..32ef9d63 100644
+--- a/src/backend/render/wayland/blur_effect.rs
++++ b/src/backend/render/wayland/blur_effect.rs
+@@ -64,6 +64,22 @@ struct BlurParameters {
+ static HALF_RES_BLUR: LazyLock<bool> =
+     LazyLock::new(|| std::env::var_os("COSMIC_HALF_RES_BLUR").is_some_and(|v| v == "1"));
+ 
++thread_local! {
++    static REDUCED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
++}
++
++// Only the current output traversal sees this budget, including on nested renders.
++pub(crate) fn with_budget<T>(reduced: bool, render: impl FnOnce() -> T) -> T {
++    struct Reset(bool);
++    impl Drop for Reset {
++        fn drop(&mut self) {
++            REDUCED.set(self.0);
++        }
++    }
++    let _reset = Reset(REDUCED.replace(reduced));
++    render()
++}
++
+ fn blur_plan(
+     src: Size<f64, Buffer>,
+     mut params: BlurParameters,
+@@ -80,6 +96,9 @@ fn blur_plan(
+     // Each remaining level now starts at the same physical resolution as
+     // the next level of the original pyramid. Keep its texel offset intact.
+     params.passes -= 1;
++    if REDUCED.get() && params.passes >= 3 {
++        return blur_plan(half.to_f64(), params, true);
++    }
+     (half.to_f64(), params)
+ }
+ 
+@@ -342,7 +361,7 @@ impl BlurElement {
+         let (src, params) = blur_plan(
+             src,
+             BLUR_PARAMS[strength.min(MAX_STEPS - 1)],
+-            *HALF_RES_BLUR,
++            *HALF_RES_BLUR || REDUCED.get(),
+         );
+ 
+         let dirty = !(state
+@@ -847,6 +866,22 @@ fn render_blur(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn budget_only_changes_the_current_output() {
++        let size = Size::<f64, Buffer>::from((3840., 2160.));
++        let params = *BLUR_PARAMS.last().unwrap();
++        let normal = blur_plan(size, params, true);
++        with_budget(true, || {
++            let (src, plan) = blur_plan(size, params, true);
++            assert_eq!(src.w, 960.);
++            assert_eq!(plan.passes, 2);
++            assert_eq!(plan.extended_radius, params.extended_radius);
++            with_budget(false, || assert_eq!(blur_plan(size, params, true), normal));
++            assert_eq!(blur_plan(size, params, true).0, src);
++        });
++        assert_eq!(blur_plan(size, params, true), normal);
++    }
++
+     #[test]
+     fn half_resolution_preserves_margin_and_smallest_level() {
+         for size in [(3840, 2160), (641, 481), (301, 300)] {

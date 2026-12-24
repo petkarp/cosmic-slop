@@ -1,0 +1,34 @@
+# Checking a patch series
+
+Run [`./verify`](verify) from this repository to check every base revision, patch order and final source tree. Then use the [build commands](README.md#build-and-test) in separate checkouts. The following checks exercise behavior that a matching Git tree cannot establish.
+
+## Terminal
+
+- Run a long-lived command such as `watch date` in a tab. Detach the tab, drag it back and confirm that the same command continues running.
+- Run the included Kitty graphics demo. Scroll, switch tabs and resize. Check that the image follows its terminal content and does not appear in another tab.
+- Test normal typing and keyboard shortcuts in both a shell and a Kitty keyboard protocol client.
+
+## Compositor
+
+Test a separate session first. Keep the previous launcher and avoid replacing the executable of a running compositor.
+
+| Scenario | What to check |
+| --- | --- |
+| Rapid reversal | Minimize and restore the same window before it finishes moving. Repeat with a floating window, a single tiled window and two tiles. The window should reverse without teleporting and finish at the original bounds. |
+| Maximize | Toggle maximize several times during motion. Try a slow client as well. A restored tile should remain visible without waiting for pointer movement. |
+| Replacement | Choose a profile in Chrome. The neighboring tile should stay put if the new window arrives during the vacancy hold. A genuine close should still expand the remaining tile. |
+| Drag | Drag a tile over a neighbor, pause without moving, then change sides and drop. The preview should follow a sustained hover. Crossing a target briefly or abandoning a drag should not leave a placeholder. |
+| Workspace Grid | Try one full-height window beside two vertically stacked windows. Check relative positions, label overlays and close buttons at rest and during entry and exit. |
+
+For a refresh-rate comparison use the same workload, display resolution, blur strength and power profile at each refresh rate. Compare the rate of late presentations and the 95th percentile of render-to-submit durations. Try both a blurred surface and an opaque control. Run on a fixed-refresh KMS output for the adaptive policy. A nested window cannot validate the physical presentation deadline. The [dashboard guide](https://github.com/petkarp/cosmic-comp/blob/e35ac887f3128710ea6deb5cd1938f6c40dfba29/performance-dashboard/README.md) explains the diagnostic tools.
+
+## Dock
+
+Run the patched App List inside a COSMIC dock. Sweep the pointer over icons and quickly reverse direction, then leave the dock. Check that nearby icons respond smoothly and settle back, that running indicators stay still and that click and drag targets remain in their slots. Check both horizontal and vertical docks. Small padding can limit visible growth.
+
+## Results for the v24 patch set
+
+- All three series reproduced the [recorded trees](trees) from fresh upstream downloads.
+- Release builds passed 40 compositor library tests and 3 App List tests. Terminal was checked against the fork's source tree only.
+- In a nested compositor with synthetic clients, five rapid minimize/restore or maximize/unmaximize sequences ended at the original bounds. Both ordinary restore and a deliberately stalled client produced zero blank frames in the sampled tile region. Genie shape checks passed for tiled, floating, paired, bottom-dock and side-dock cases.
+- Drag dwell and refresh-budget thresholds were unit tested. Physical frame pacing, energy usage, interactive dragging and magnification on a live dock remain unmeasured.

@@ -28,10 +28,18 @@ Within a component, apply the numbered files in order. Components can be built i
 | [02 · Window motion](patches/cosmic-comp/02-motion.patch) | Animate tiled reflow, close, focus and Genie minimize/restore. | [Springs, clipping and a shader](https://github.com/petkarp/cosmic-comp/commit/a4b798f66a01ef7c7bc1ef0b66477eae24fe518b) keep text at native size during reflow and draw the outgoing window over its neighbors. |
 | [03 · Workspace Grid](patches/cosmic-comp/03-grid.patch) | Preview workspaces with windows in their desktop positions and labels over each preview. | Adds a [standalone overview](https://github.com/petkarp/cosmic-comp/tree/e35ac887f3128710ea6deb5cd1938f6c40dfba29/workspace-grid) with refresh-aware transitions. Its build script fetches [cosmic-workspaces-epoch](https://github.com/pop-os/cosmic-workspaces-epoch/tree/2d649141055844da53d8f76fe82b5bdf44b4517f) and applies the bundled overview and Iced changes. |
 | [04 · Restore and replacement windows](patches/cosmic-comp/04-restore.patch) | Avoid a blank tile on unmaximize and a brief expansion when a window such as Chrome’s profile chooser gets replaced. | The v23 snapshot keeps the live tile underneath a temporary preview, samples motion toward presentation time and briefly holds a vacant slot. |
+| [05 · Interruptible motion and drag previews](patches/cosmic-comp/05-interruptions.patch) | Reverse Genie and maximize transitions and move neighboring tiles during a drag. | The v24 changes track position and velocity per window. A stable initial hover over a new target takes 115 ms when dragging from a placeholder, then 70 ms on subsequent targets. The 155 ms preview eases to a stop before moving to the latest candidate. |
+| [06 · Adaptive blur budget](patches/cosmic-comp/06-frame-budget.patch) | Give each fixed-refresh output a separate threshold for simplifying expensive blur. | The v24 scheduler uses the refresh interval and measured render-to-submit time. Three consecutive pressured frames trigger reduced capture resolution. Thirty comfortable frames restore quality. |
 
 ### Dock
 
 [01 · Icon magnification](patches/cosmic-applets/01-magnify.patch) grows the icon under the pointer and nearby icons with a distance falloff. Only the image grows, so click targets, running indicators and drag positions stay fixed. Growth is limited by the dock padding. The current COSMIC panel hosts **cosmic-app-list** from cosmic-applets. The [older cosmic-dock](https://github.com/pop-os/cosmic-dock) is a GNOME Shell extension and needs no patch here.
+
+### What the frame budget measures
+
+A 60 Hz monitor has 16.67 ms per refresh. At 100 Hz it has 10 ms. The high threshold is 75% of that interval, or about 12.5 ms and 7.5 ms respectively. A missed presentation also counts. Recovery requires on-time frames at or below 50%. Variable refresh and the NVIDIA vendor exception bypass this policy.
+
+Only strong blur changes. Four-pass blur can start at quarter width and height instead of half with `COSMIC_HALF_RES_BLUR=1`. The output resolution, window content and input sampling stay unchanged. Scenes without eligible blur see no workload reduction from this patch. These are control thresholds, not benchmark results.
 
 ## Apply and verify
 
@@ -44,11 +52,13 @@ Run from the root of this repository with Git and Bash. Choose a new directory f
 git -C ../patched-comp diff --cached --stat
 ```
 
+Run [`./verify`](verify) to recreate all three series in temporary directories and compare them with the [expected Git trees](trees). This requires network access and does not compile or run the patched applications.
+
 For manual application, check out the matching commit in [bases](bases) on a clean branch. Run `git apply --index` on each numbered file in that component's directory. Review the staged diff and commit it before making more changes. To discard a trial build, leave the checkout unused and keep launching the packaged binaries.
 
 ## Build and test
 
-Install the native dependencies listed by each upstream project first. Run the commands from the corresponding patched source directory.
+See the [behavioral checks](TESTING.md) for what to test after building. Install the native dependencies listed by each upstream project first. Run the commands from the corresponding patched source directory.
 
 | Component | Commands |
 | --- | --- |
@@ -63,6 +73,6 @@ Install the native dependencies listed by each upstream project first. Run the c
 2. Stage only the intended files, including new source files. Review `git diff --cached` and run the component's tests.
 3. From the component checkout, export `git diff --cached --binary > /path/to/cosmic-slop/patches/COMPONENT/NN-description.patch`. Use the next two-digit number.
 4. Add a direct link and explain the user-visible change, implementation, dependencies and limits here. If moving the base, update `bases`, the links and any affected patches together.
-5. Apply again in a fresh directory. Compare `git write-tree` there and in the source checkout. Matching IDs verify file content and permissions. They do not measure display latency or battery life.
+5. Apply again in a fresh directory. Compare `git write-tree` there and in the source checkout. Update [trees](trees) with the verified ID and run `./verify`. Matching IDs verify file content and permissions. They do not measure display latency or battery life.
 
 These are unofficial changes. Upstream code and bundled changes retain their respective license notices.

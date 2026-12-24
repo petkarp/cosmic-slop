@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Rebuild the series in temporary checkouts without building or running patched code.
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+while read -r name base; do
+    dest="$tmp/$name"
+    ./apply "$name" "$dest" </dev/null
+    [[ $(git -C "$dest" rev-parse HEAD) == "$base" ]]
+    actual=$(git -C "$dest" write-tree)
+    expected=$(awk -v name="$name" '$1 == name {print $2}' trees)
+    if [[ $actual != "$expected" ]]; then
+        echo "$name produced $actual, expected $expected" >&2
+        exit 1
+    fi
+    echo "$name matches"
+done <bases
