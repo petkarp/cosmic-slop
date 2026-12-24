@@ -1,0 +1,1016 @@
+diff --git a/src/backend/kms/device.rs b/src/backend/kms/device.rs
+index d4530349..2c90e6b6 100644
+--- a/src/backend/kms/device.rs
++++ b/src/backend/kms/device.rs
+@@ -927,6 +927,7 @@ impl LockedDevice<'_> {
+                             Some(&self.inner.render_node),
+                             renderer,
+                             shell,
++                            std::time::Instant::now(),
+                             now,
+                             output,
+                             CursorMode::All,
+diff --git a/src/backend/kms/mod.rs b/src/backend/kms/mod.rs
+index 7b324249..5fcbb878 100644
+--- a/src/backend/kms/mod.rs
++++ b/src/backend/kms/mod.rs
+@@ -1171,6 +1171,7 @@ impl KmsGuard<'_> {
+                                     Some(&device.inner.render_node),
+                                     &mut renderer,
+                                     &shell,
++                                    std::time::Instant::now(),
+                                     now,
+                                     output,
+                                     CursorMode::All,
+@@ -1282,6 +1283,7 @@ impl KmsGuard<'_> {
+                                 Some(&device.inner.render_node),
+                                 &mut renderer,
+                                 &shell,
++                                std::time::Instant::now(),
+                                 now,
+                                 output,
+                                 CursorMode::All,
+@@ -1327,6 +1329,7 @@ impl KmsGuard<'_> {
+                         Some(&device.inner.render_node),
+                         &mut renderer,
+                         &shell,
++                        std::time::Instant::now(),
+                         now,
+                         output,
+                         CursorMode::All,
+diff --git a/src/backend/kms/surface/mod.rs b/src/backend/kms/surface/mod.rs
+index a80ce2c5..5fd3f293 100644
+--- a/src/backend/kms/surface/mod.rs
++++ b/src/backend/kms/surface/mod.rs
+@@ -1177,11 +1177,23 @@ impl SurfaceThreadState {
+             vrr = has_active_fullscreen;
+         }
+ 
++        // Bridge the monotonic KMS target to the animation clock by duration.
++        // Leave cursor and protocol timestamps on the actual clock.
++        let sample = std::time::Instant::now();
++        let now = self.clock.now();
++        let frame_time = sample
++            + animation_lead(
++                now.into(),
++                estimated_presentation,
++                self.timings.refresh_interval(),
++                vrr,
++            );
+         let mut elements = output_elements(
+             Some(&render_node),
+             &mut renderer,
+             &self.shell,
+-            self.clock.now(),
++            frame_time,
++            now,
+             self.mirroring.as_ref().unwrap_or(&self.output),
+             CursorMode::All,
+             #[cfg(not(feature = "debug"))]
+@@ -2172,3 +2184,28 @@ mod redraw_tests {
+         assert!(!before.load(Ordering::Acquire));
+     }
+ }
++
++// A stale target, VRR or missing timing data gives no reliable look-ahead.
++// Limit early callbacks to one refresh so an animation cannot jump ahead.
++fn animation_lead(now: Duration, target: Duration, interval: Duration, vrr: bool) -> Duration {
++    if vrr {
++        Duration::ZERO
++    } else {
++        target.saturating_sub(now).min(interval)
++    }
++}
++
++#[test]
++fn animation_sampling_stays_within_one_refresh() {
++    let ms = Duration::from_millis;
++    for period in [ms(10), Duration::from_nanos(16_666_667)] {
++        let target = ms(100) + period;
++        for start in [ms(100), ms(103), ms(107)] {
++            assert_eq!(start + animation_lead(start, target, period, false), target);
++        }
++        assert_eq!(animation_lead(ms(100), ms(200), period, false), period);
++        assert_eq!(animation_lead(ms(100), target, period, true), ms(0));
++        assert_eq!(animation_lead(ms(100), ms(98), period, false), ms(0));
++        assert_eq!(animation_lead(ms(100), ms(0), period, false), ms(0));
++    }
++}
+diff --git a/src/backend/render/mod.rs b/src/backend/render/mod.rs
+index 46535cac..3e5cd24f 100644
+--- a/src/backend/render/mod.rs
++++ b/src/backend/render/mod.rs
+@@ -630,6 +630,7 @@ pub fn output_elements<R>(
+     _gpu: Option<&DrmNode>,
+     renderer: &mut R,
+     shell: &Arc<parking_lot::RwLock<Shell>>,
++    frame_time: Instant,
+     now: Time<Monotonic>,
+     output: &Output,
+     cursor_mode: CursorMode,
+@@ -703,6 +704,7 @@ where
+         renderer,
+         shell,
+         zoom_state.as_ref(),
++        frame_time,
+         now,
+         output,
+         previous_workspace,
+@@ -727,6 +729,7 @@ pub fn workspace_elements<R>(
+     renderer: &mut R,
+     shell: &Arc<parking_lot::RwLock<Shell>>,
+     zoom_level: Option<&ZoomState>,
++    frame_time: Instant,
+     now: Time<Monotonic>,
+     output: &Output,
+     previous: Option<(WorkspaceHandle, usize, WorkspaceDelta)>,
+@@ -741,8 +744,6 @@ where
+     CosmicMappedRenderElement<R>: RenderElement<R>,
+     WorkspaceRenderElement<R>: RenderElement<R>,
+ {
+-    // Use one clock sample for all workspace passes on this output.
+-    let frame_time = Instant::now();
+     let mut elements = Vec::<CosmicElement<R>>::new();
+ 
+     let shell_ref = shell.read();
+@@ -1567,6 +1568,7 @@ where
+         renderer,
+         shell,
+         zoom_level,
++        Instant::now(),
+         now,
+         output,
+         previous,
+diff --git a/src/shell/layout/floating/mod.rs b/src/shell/layout/floating/mod.rs
+index eccaa526..7d38ff5f 100644
+--- a/src/shell/layout/floating/mod.rs
++++ b/src/shell/layout/floating/mod.rs
+@@ -18,7 +18,10 @@ use smithay::{
+         drm::DrmNode,
+         renderer::element::{
+             RenderElement,
+-            utils::{Relocate, RelocateRenderElement, RescaleRenderElement},
++            utils::{
++                ConstrainAlign, ConstrainScaleBehavior, Relocate, RelocateRenderElement,
++                RescaleRenderElement,
++            },
+         },
+     },
+     desktop::{PopupKind, Space, WindowSurfaceType, layer_map_for_output, space::SpaceElement},
+@@ -1644,6 +1647,62 @@ impl FloatingLayout {
+                     continue;
+                 }
+             }
++            // Expand by revealing the full-resolution client image. A delayed
++            // configure keeps the original tile visible until the new buffer arrives.
++            if let Some(
++                anim @ Animation::Tiled {
++                    previous_geometry, ..
++                },
++            ) = self.animations.get(elem)
++                && elem.is_maximized(true)
++            {
++                let client = elem.geometry().to_physical_precise_round(output_scale);
++                let mut geo = anim.geometry(
++                    frame_time,
++                    output_geometry,
++                    output_geometry.as_local(),
++                    None,
++                    self.gaps(),
++                );
++                if elem.geometry().size == previous_geometry.size.as_logical()
++                    && !elem.is_maximized(false)
++                {
++                    geo = *previous_geometry;
++                }
++                let map = |element| {
++                    super::tiling::constrain_window(
++                        element,
++                        geo,
++                        client,
++                        ConstrainScaleBehavior::CutOff,
++                        ConstrainAlign::TOP_LEFT,
++                        output_scale,
++                    )
++                };
++                elem.push_render_elements(
++                    renderer,
++                    geo.loc.as_logical().to_physical_precise_round(output_scale) - client.loc,
++                    Some(geo.size.as_logical()),
++                    output_scale.into(),
++                    alpha,
++                    None,
++                    scanout_node,
++                    &mut |e| {
++                        if let Some(e) = map(e) {
++                            push(e)
++                        }
++                    },
++                    &mut |e| {
++                        if let Some(e) = map(e) {
++                            lower_elements.push(e)
++                        }
++                    },
++                );
++                for e in lower_elements.drain(..) {
++                    push(e);
++                }
++                continue;
++            }
+             let (mut geometry, alpha) = self
+                 .animations
+                 .get(elem)
+diff --git a/src/shell/layout/tiling/mod.rs b/src/shell/layout/tiling/mod.rs
+index bc80eb91..0da2dbb2 100644
+--- a/src/shell/layout/tiling/mod.rs
++++ b/src/shell/layout/tiling/mod.rs
+@@ -80,6 +80,7 @@ mod spring;
+ pub use self::blocker::*;
+ pub use self::grabs::*;
+ 
++const REPLACEMENT_GRACE: Duration = Duration::from_millis(150);
+ const CLOSE_REFLOW: Duration = Duration::from_millis(260);
+ 
+ fn layout_progress(elapsed: Duration, duration: Duration) -> f32 {
+@@ -143,6 +144,9 @@ impl TargetZone {
+ 
+ #[derive(Debug, Clone, Default)]
+ struct TreeQueue {
++    // No dead client or interactive placeholder in the live tree. Only the
++    // removed split is retained, and any subsequent layout edit invalidates it.
++    vacancy: Option<(Instant, RestoreTilingState)>,
+     trees: VecDeque<(Tree<Data>, Duration, Option<TilingBlocker>)>,
+     animation_start: Option<Instant>,
+     origins: HashMap<NodeId, spring::Motion>,
+@@ -155,6 +159,7 @@ impl TreeQueue {
+         duration: impl Into<Option<Duration>>,
+         blocker: Option<TilingBlocker>,
+     ) {
++        self.vacancy = None;
+         self.trees
+             .push_back((tree, duration.into().unwrap_or(Duration::ZERO), blocker))
+     }
+@@ -389,6 +394,7 @@ impl TilingLayout {
+         TilingLayout {
+             focus_fade: Default::default(),
+             queue: TreeQueue {
++                vacancy: None,
+                 trees: {
+                     let mut queue = VecDeque::new();
+                     queue.push_back((Tree::new(), Duration::ZERO, None));
+@@ -427,6 +433,28 @@ impl TilingLayout {
+         self.output = output.clone();
+     }
+ 
++    pub(crate) fn map_new<'a>(
++        &mut self,
++        window: CosmicMapped,
++        focus: impl Iterator<Item = &'a FocusTarget> + 'a,
++    ) {
++        if let Some((deadline, slot)) = self.queue.vacancy.take()
++            && Instant::now() < deadline
++        {
++            self.remap(window, None, Some(slot), Some(focus));
++        } else {
++            self.map(window, Some(focus), None);
++        }
++    }
++
++    fn finish_vacancy(&mut self) {
++        if self.queue.vacancy.take().is_some() {
++            let mut tree = self.tree().copy_clone();
++            let blocker = Self::update_positions(&self.output, &mut tree, self.gaps());
++            self.queue.push_tree(tree, ANIMATION_DURATION, blocker);
++        }
++    }
++
+     pub fn map<'a>(
+         &mut self,
+         window: CosmicMapped,
+@@ -534,7 +562,15 @@ impl TilingLayout {
+                 *window.tiling_node_id.lock().unwrap() = Some(new_id);
+ 
+                 let blocker = TilingLayout::update_positions(&self.output, &mut tree, gaps);
+-                self.queue.push_tree(tree, RESTORE_DURATION, blocker);
++                self.queue.push_tree(
++                    tree,
++                    if from.is_some() {
++                        RESTORE_DURATION
++                    } else {
++                        ANIMATION_DURATION
++                    },
++                    blocker,
++                );
+                 return;
+             }
+ 
+@@ -571,7 +607,15 @@ impl TilingLayout {
+                 *window.tiling_node_id.lock().unwrap() = Some(new_id);
+ 
+                 let blocker = TilingLayout::update_positions(&self.output, &mut tree, gaps);
+-                self.queue.push_tree(tree, RESTORE_DURATION, blocker);
++                self.queue.push_tree(
++                    tree,
++                    if from.is_some() {
++                        RESTORE_DURATION
++                    } else {
++                        ANIMATION_DURATION
++                    },
++                    blocker,
++                );
+                 return;
+             }
+         }
+@@ -1337,21 +1381,19 @@ impl TilingLayout {
+         &self.queue.trees.back().unwrap().0
+     }
+ 
+-    // Called immediately after unmapping a closing tile. Leave moves,
+-    // minimization and interactive resize on their original timelines.
+-    pub(crate) fn ease_close_reflow(&mut self) {
+-        if self.queue.trees.len() > 1 {
+-            let (_, duration, _) = self.queue.trees.back_mut().unwrap();
+-            if *duration == ANIMATION_DURATION {
+-                *duration = CLOSE_REFLOW;
+-            }
+-        }
++    pub fn unmap(
++        &mut self,
++        window: &CosmicMapped,
++        to: Option<Rectangle<i32, Local>>,
++    ) -> Result<Option<RestoreTilingState>, NodeIdError> {
++        self.unmap_internal_window(window, to, false)
+     }
+ 
+-    pub fn unmap(
++    pub(crate) fn unmap_internal_window(
+         &mut self,
+         window: &CosmicMapped,
+         to: Option<Rectangle<i32, Local>>,
++        closing: bool,
+     ) -> Result<Option<RestoreTilingState>, NodeIdError> {
+         let node_id = window
+             .tiling_node_id
+@@ -1396,7 +1438,10 @@ impl TilingLayout {
+             })
+         };
+ 
+-        if self.unmap_window_internal(window, to.is_some()) {
++        let reservation = state
++            .as_ref()
++            .filter(|_| closing && self.last_overview_hover.is_none());
++        if self.unmap_window_internal(window, to.is_some(), reservation) {
+             if let Some(to) = to {
+                 let tree = &mut self
+                     .queue
+@@ -1428,6 +1473,7 @@ impl TilingLayout {
+         window: &CosmicMapped,
+         type_: PlaceholderType,
+     ) -> Option<NodeId> {
++        self.finish_vacancy();
+         let node_id = window.tiling_node_id.lock().unwrap().take()?;
+ 
+         // Initialize last_overview_hover to the placeholder position so that
+@@ -1457,7 +1503,12 @@ impl TilingLayout {
+         Some(node_id)
+     }
+ 
+-    fn unmap_window_internal(&mut self, mapped: &CosmicMapped, minimizing: bool) -> bool {
++    fn unmap_window_internal(
++        &mut self,
++        mapped: &CosmicMapped,
++        minimizing: bool,
++        reservation: Option<&RestoreTilingState>,
++    ) -> bool {
+         let tiling_node_id = mapped.tiling_node_id.lock().unwrap().as_ref().cloned();
+         let gaps = self.gaps();
+ 
+@@ -1475,6 +1526,14 @@ impl TilingLayout {
+ 
+             TilingLayout::unmap_internal(&mut tree, &node_id);
+ 
++            if let Some(slot) = reservation {
++                // Keep surviving client buffers at their existing sizes. Calling
++                // update_positions here would already request a full-width buffer.
++                self.queue.push_tree(tree, None, None);
++                self.queue.vacancy = Some((Instant::now() + REPLACEMENT_GRACE, slot.clone()));
++                return true;
++            }
++
+             let duration = if minimizing {
+                 MINIMIZE_ANIMATION_DURATION
+             } else {
+@@ -1550,6 +1609,7 @@ impl TilingLayout {
+     }
+ 
+     pub fn move_current_node(&mut self, direction: Direction, seat: &Seat<State>) -> MoveResult {
++        self.finish_vacancy();
+         let gaps = self.gaps();
+ 
+         let mut tree = self.queue.trees.back().unwrap().0.copy_clone();
+@@ -2382,7 +2442,7 @@ impl TilingLayout {
+             .filter(|w| !w.alive())
+             .collect::<Vec<_>>();
+         for dead_window in dead_windows.iter() {
+-            self.unmap_window_internal(dead_window, false);
++            self.unmap_window_internal(dead_window, false, None);
+         }
+ 
+         for (mapped, _) in self.mapped() {
+@@ -2403,12 +2463,21 @@ impl TilingLayout {
+     }
+ 
+     pub fn animations_going(&self) -> bool {
+-        self.queue.animation_start.is_some()
++        self.queue.vacancy.is_some()
++            || self.queue.animation_start.is_some()
+             || self.focus_fade.lock().unwrap().running(Instant::now())
+     }
+ 
+     pub fn update_animation_state(&mut self) -> HashMap<ClientId, Client> {
+         let mut clients = HashMap::new();
++        if self
++            .queue
++            .vacancy
++            .as_ref()
++            .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
++        {
++            self.finish_vacancy();
++        }
+         let mut ready_trees = 0;
+         for (_, _, blocker) in self.queue.trees.iter().skip(1) {
+             if let Some(blocker) = blocker.as_ref() {
+@@ -2584,6 +2653,7 @@ impl TilingLayout {
+         edges: ResizeEdge,
+         amount: i32,
+     ) -> bool {
++        self.finish_vacancy();
+         let gaps = self.gaps();
+ 
+         let mut tree = self.queue.trees.back().unwrap().0.copy_clone();
+@@ -3276,7 +3346,7 @@ impl TilingLayout {
+                 if !mapped.bbox().contains((location - geo.loc).as_logical()) {
+                     continue;
+                 }
+-                if mapped.is_maximized(false) {
++                if mapped.is_maximized(true) {
+                     continue;
+                 }
+                 if let Some((target, surface_offset)) = mapped.focus_under(
+@@ -3315,7 +3385,7 @@ impl TilingLayout {
+                 if !mapped.bbox().contains((location - geo.loc).as_logical()) {
+                     continue;
+                 }
+-                if mapped.is_maximized(false) {
++                if mapped.is_maximized(true) {
+                     continue;
+                 }
+                 if let Some((target, surface_offset)) = mapped.focus_under(
+@@ -5138,7 +5208,7 @@ fn render_old_tree(
+                     _ => unreachable!(),
+                 },
+             )
+-            .filter(|(mapped, _, _, _)| !mapped.is_maximized(false))
++            .filter(|(mapped, _, _, _)| !mapped.is_maximized(true))
+             .filter(|(mapped, _, _, _)| {
+                 if let Some(root) = target_tree.root_node_id() {
+                     is_swap_mode
+@@ -5770,44 +5840,8 @@ fn render_new_tree_windows<R>(
+                 };
+ 
+                 // Reflow uses CutOff at unit scale. Only the clip and origin move.
+-                let map_elem = |element| match element {
+-                    CosmicMappedRenderElement::Stack(elem) => constrain_render_elements(
+-                        std::iter::once(elem),
+-                        geo.loc.as_logical().to_physical_precise_round(output_scale)
+-                            - elem_geometry.loc,
+-                        geo.as_logical().to_physical_precise_round(output_scale),
+-                        elem_geometry,
+-                        behavior,
+-                        align,
+-                        output_scale,
+-                    )
+-                    .next()
+-                    .map(CosmicMappedRenderElement::TiledStack),
+-                    CosmicMappedRenderElement::Window(elem) => constrain_render_elements(
+-                        std::iter::once(elem),
+-                        geo.loc.as_logical().to_physical_precise_round(output_scale)
+-                            - elem_geometry.loc,
+-                        geo.as_logical().to_physical_precise_round(output_scale),
+-                        elem_geometry,
+-                        behavior,
+-                        align,
+-                        output_scale,
+-                    )
+-                    .next()
+-                    .map(CosmicMappedRenderElement::TiledWindow),
+-                    CosmicMappedRenderElement::Overlay(elem) => constrain_render_elements(
+-                        std::iter::once(elem),
+-                        geo.loc.as_logical().to_physical_precise_round(output_scale)
+-                            - elem_geometry.loc,
+-                        geo.as_logical().to_physical_precise_round(output_scale),
+-                        elem_geometry,
+-                        behavior,
+-                        align,
+-                        output_scale,
+-                    )
+-                    .next()
+-                    .map(CosmicMappedRenderElement::TiledOverlay),
+-                    x => Some(x),
++                let map_elem = |element| {
++                    constrain_window(element, geo, elem_geometry, behavior, align, output_scale)
+                 };
+ 
+                 let mut upper_elements = SmallVec::<[CosmicMappedRenderElement<R>; 4]>::new_const();
+@@ -6090,8 +6124,10 @@ fn render_new_tree(
+                 }
+             };
+ 
++            // Follow the requested layer immediately. Until the client
++            // commits its restore configure, clip its last buffer to the tile.
+             if let Data::Mapped { mapped, .. } = data
+-                && mapped.is_maximized(false)
++                && mapped.is_maximized(true)
+             {
+                 return;
+             }
+@@ -6126,3 +6162,54 @@ fn scale_to_center<C>(
+         )
+     }
+ }
++
++pub(super) fn constrain_window<R: AsGlowRenderer>(
++    element: CosmicMappedRenderElement<R>,
++    geo: Rectangle<i32, Local>,
++    elem_geometry: Rectangle<i32, smithay::utils::Physical>,
++    behavior: ConstrainScaleBehavior,
++    align: ConstrainAlign,
++    output_scale: f64,
++) -> Option<CosmicMappedRenderElement<R>>
++where
++    R::TextureId: Send + Clone + 'static,
++    CosmicWindowRenderElement<R>: RenderElement<R>,
++    CosmicStackRenderElement<R>: RenderElement<R>,
++{
++    match element {
++        CosmicMappedRenderElement::Stack(elem) => constrain_render_elements(
++            std::iter::once(elem),
++            geo.loc.as_logical().to_physical_precise_round(output_scale) - elem_geometry.loc,
++            geo.as_logical().to_physical_precise_round(output_scale),
++            elem_geometry,
++            behavior,
++            align,
++            output_scale,
++        )
++        .next()
++        .map(CosmicMappedRenderElement::TiledStack),
++        CosmicMappedRenderElement::Window(elem) => constrain_render_elements(
++            std::iter::once(elem),
++            geo.loc.as_logical().to_physical_precise_round(output_scale) - elem_geometry.loc,
++            geo.as_logical().to_physical_precise_round(output_scale),
++            elem_geometry,
++            behavior,
++            align,
++            output_scale,
++        )
++        .next()
++        .map(CosmicMappedRenderElement::TiledWindow),
++        CosmicMappedRenderElement::Overlay(elem) => constrain_render_elements(
++            std::iter::once(elem),
++            geo.loc.as_logical().to_physical_precise_round(output_scale) - elem_geometry.loc,
++            geo.as_logical().to_physical_precise_round(output_scale),
++            elem_geometry,
++            behavior,
++            align,
++            output_scale,
++        )
++        .next()
++        .map(CosmicMappedRenderElement::TiledOverlay),
++        x => Some(x),
++    }
++}
+diff --git a/src/shell/mod.rs b/src/shell/mod.rs
+index 396fbe3f..f9a0437d 100644
+--- a/src/shell/mod.rs
++++ b/src/shell/mod.rs
+@@ -3247,9 +3247,15 @@ impl Shell {
+                 workspace.unmaximize_request(&mapped);
+             }
+             let focus_stack = workspace.focus_stack.get(&seat);
+-            workspace
+-                .tiling_layer
+-                .map(mapped.clone(), Some(focus_stack.iter()), None);
++            if should_be_maximized || should_be_minimized || should_be_sticky {
++                workspace
++                    .tiling_layer
++                    .map(mapped.clone(), Some(focus_stack.iter()), None);
++            } else {
++                workspace
++                    .tiling_layer
++                    .map_new(mapped.clone(), focus_stack.iter());
++            }
+         }
+ 
+         if should_be_sticky {
+diff --git a/src/shell/transition.rs b/src/shell/transition.rs
+index 0c2d2216..89760eb3 100644
+--- a/src/shell/transition.rs
++++ b/src/shell/transition.rs
+@@ -133,7 +133,7 @@ impl Preview {
+         })
+     }
+ 
+-    pub(super) fn close(mut self, tiled: bool) -> Option<Closing> {
++    pub(super) fn snapshot_animation(mut self, tiled: bool) -> Option<Snapshot> {
+         let bounds = self
+             .parts
+             .iter()
+@@ -142,7 +142,7 @@ impl Preview {
+         for p in &mut self.parts {
+             p.id = Id::new();
+         }
+-        Some(Closing {
++        Some(Snapshot {
+             start: Instant::now(),
+             bounds,
+             tiled,
+@@ -152,38 +152,29 @@ impl Preview {
+ }
+ 
+ #[derive(Debug)]
+-pub(super) struct Closing {
++pub(super) struct Snapshot {
+     start: Instant,
+     bounds: Rectangle<i32, Physical>,
+     tiled: bool,
+     preview: Mutex<(Preview, bool)>,
+ }
+-impl Closing {
++impl Snapshot {
+     pub(super) fn running(&self) -> bool {
+         self.start.elapsed() < self.duration()
+     }
+     fn duration(&self) -> Duration {
+         if self.tiled { TILE_CLOSE } else { CLOSE }
+     }
+-    pub(super) fn draw(
++    fn prepare(
+         &self,
+-        frame_time: Instant,
+         renderer: &mut GlowRenderer,
+         scale: f64,
+-        mut push: impl FnMut(TextureRenderElement<GlesTexture>),
+-    ) {
+-        let t = frame_time
+-            .saturating_duration_since(self.start)
+-            .as_secs_f64()
+-            / self.duration().as_secs_f64();
+-        if t >= 1. {
+-            return;
+-        }
++        preview: &mut Preview,
++        pending: &mut bool,
++    ) -> bool {
+         let context = renderer.context_id();
+-        let mut state = self.preview.lock().unwrap();
+-        let (preview, pending) = &mut *state;
+         if preview.scale != scale || preview.parts.iter().any(|p| p.context != context) {
+-            return;
++            return false;
+         }
+         if *pending {
+             *pending = false;
+@@ -196,10 +187,86 @@ impl Closing {
+                         preview.parts.clear();
+                         preview.parts.push(part);
+                     }
+-                    Err(err) => tracing::debug!(?err, "Using imported textures for tile close"),
++                    Err(err) => tracing::debug!(?err, "Using imported textures for transition"),
+                 }
+             }
+         }
++        true
++    }
++
++    // Reveal the live tile underneath without rescaling glyphs. The old
++    // maximized image moves with the top-left corner and is cropped to fit.
++    pub(super) fn draw_restore(
++        &self,
++        frame_time: Instant,
++        renderer: &mut GlowRenderer,
++        scale: f64,
++        tile: Rectangle<i32, Physical>,
++        mut push: impl FnMut(TextureRenderElement<GlesTexture>),
++    ) {
++        let t = frame_time
++            .saturating_duration_since(self.start)
++            .as_secs_f64()
++            / self.duration().as_secs_f64();
++        if t >= 1. || tile.is_empty() {
++            return;
++        }
++        let mut state = self.preview.lock().unwrap();
++        let (preview, pending) = &mut *state;
++        if !self.prepare(renderer, scale, preview, pending) {
++            return;
++        }
++        let [part] = preview.parts.as_slice() else {
++            return;
++        };
++        if part._buffer.is_some() {
++            return;
++        }
++        let rect = restore_bounds(self.bounds, tile, t);
++        let size = rect
++            .size
++            .to_f64()
++            .to_logical(Scale::from(scale))
++            .to_i32_round();
++        if size.is_empty() {
++            return;
++        }
++        push(TextureRenderElement::from_static_texture(
++            part.id.clone(),
++            renderer.context_id(),
++            rect.loc.to_f64(),
++            part.texture.clone(),
++            1,
++            Transform::Normal,
++            Some(((1. - t) * 3.).min(1.) as f32),
++            Some(Rectangle::from_size(
++                (rect.size.w as f64, rect.size.h as f64).into(),
++            )),
++            Some(size),
++            None,
++            Kind::Unspecified,
++        ));
++    }
++    pub(super) fn draw(
++        &self,
++        frame_time: Instant,
++        renderer: &mut GlowRenderer,
++        scale: f64,
++        mut push: impl FnMut(TextureRenderElement<GlesTexture>),
++    ) {
++        let t = frame_time
++            .saturating_duration_since(self.start)
++            .as_secs_f64()
++            / self.duration().as_secs_f64();
++        if t >= 1. {
++            return;
++        }
++        let context = renderer.context_id();
++        let mut state = self.preview.lock().unwrap();
++        let (preview, pending) = &mut *state;
++        if !self.prepare(renderer, scale, preview, pending) {
++            return;
++        }
+         let (factor, opacity) = close_motion(t, self.tiled);
+         let center = self.bounds.loc.to_f64() + self.bounds.size.to_f64().to_point().downscale(2.);
+         for p in &preview.parts {
+@@ -266,3 +333,34 @@ fn tile_shrinks_before_fading() {
+     assert!(close_motion(0.5, true).1 > 0.5);
+     assert_eq!(close_motion(0.5, false), (0.97, 0.5));
+ }
++
++fn restore_bounds(
++    from: Rectangle<i32, Physical>,
++    to: Rectangle<i32, Physical>,
++    t: f64,
++) -> Rectangle<i32, Physical> {
++    let p = t * t * (3. - 2. * t);
++    let mix = |a: i32, b: i32| (a as f64 + (b as f64 - a as f64) * p).round() as i32;
++    Rectangle::new(
++        (mix(from.loc.x, to.loc.x), mix(from.loc.y, to.loc.y)).into(),
++        (
++            mix(from.size.w, to.size.w.min(from.size.w)),
++            mix(from.size.h, to.size.h.min(from.size.h)),
++        )
++            .into(),
++    )
++}
++
++#[test]
++fn restore_crops_monotonically_to_right_tile() {
++    let full = Rectangle::new((0, 0).into(), (3840, 2160).into());
++    let tile = Rectangle::new((1924, 8).into(), (1908, 2080).into());
++    let mut prev = full;
++    assert_eq!(restore_bounds(full, tile, 0.), full);
++    for step in 1..=100 {
++        let r = restore_bounds(full, tile, step as f64 / 100.);
++        assert!(r.loc.x >= prev.loc.x && r.size.w <= prev.size.w && r.size.h <= prev.size.h);
++        prev = r;
++    }
++    assert_eq!(prev, tile);
++}
+diff --git a/src/shell/workspace.rs b/src/shell/workspace.rs
+index 889fd1b7..a6cba71b 100644
+--- a/src/shell/workspace.rs
++++ b/src/shell/workspace.rs
+@@ -117,7 +117,8 @@ pub struct Workspace {
+     pub image_copy: ImageCopySessions,
+     output_stack: VecDeque<OutputMatch>,
+     pub(super) backdrop_id: Id,
+-    closing: VecDeque<super::transition::Closing>,
++    closing: VecDeque<super::transition::Snapshot>,
++    restoring: Option<(CosmicMapped, super::transition::Snapshot)>,
+     pub dirty: AtomicBool,
+ }
+ 
+@@ -413,6 +414,7 @@ impl Workspace {
+             },
+             backdrop_id: Id::new(),
+             closing: VecDeque::new(),
++            restoring: None,
+             dirty: AtomicBool::new(false),
+         }
+     }
+@@ -451,6 +453,7 @@ impl Workspace {
+             },
+             backdrop_id: Id::new(),
+             closing: VecDeque::new(),
++            restoring: None,
+             dirty: AtomicBool::new(false),
+         }
+     }
+@@ -548,7 +551,8 @@ impl Workspace {
+     }
+ 
+     pub(crate) fn animation_requested(&self, query: crate::shell::AnimationQuery) -> bool {
+-        !self.closing.is_empty()
++        self.restoring.is_some()
++            || !self.closing.is_empty()
+             || self.tiling_layer.animations_going()
+             || self.floating_layer.animation_requested(query)
+             || self.fullscreen_surfaces.iter().any(|f| f.is_animating())
+@@ -556,6 +560,12 @@ impl Workspace {
+     }
+ 
+     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
++        if self.restoring.as_ref().is_some_and(|(m, animation)| {
++            !animation.running() || !m.alive() || m.is_maximized(true) || m.is_minimized()
++        }) {
++            self.restoring = None;
++            self.dirty.store(true, Ordering::SeqCst);
++        }
+         while self.closing.front().is_some_and(|c| !c.running()) {
+             self.closing.pop_front();
+             self.dirty.store(true, Ordering::SeqCst);
+@@ -657,6 +667,14 @@ impl Workspace {
+     }
+ 
+     pub fn unmap_element(&mut self, mapped: &CosmicMapped) -> Option<WorkspaceRestoreData> {
++        self.unmap_element_internal(mapped, false)
++    }
++
++    fn unmap_element_internal(
++        &mut self,
++        mapped: &CosmicMapped,
++        closing: bool,
++    ) -> Option<WorkspaceRestoreData> {
+         let was_maximized = if mapped.maximized_state.lock().unwrap().is_some() {
+             // If surface is maximized then unmaximize it, so it is assigned to only one layer
+             self.unmaximize_request(mapped)
+@@ -680,7 +698,11 @@ impl Workspace {
+             });
+         }
+ 
+-        if let Ok(state) = self.tiling_layer.unmap(mapped, None) {
++        if let Ok(state) = self.tiling_layer.unmap_internal_window(
++            mapped,
++            None,
++            closing && was_maximized.is_none() && mapped.is_window(),
++        ) {
+             return Some(WorkspaceRestoreData::Tiling(TilingRestoreData {
+                 state,
+                 was_maximized: was_maximized.is_some(),
+@@ -714,13 +736,11 @@ impl Workspace {
+             .mapped()
+             .find(|m| m.is_window() && &m.active_window() == surface)
+             .map(|m| m.preview.clone());
+-        let result = self.unmap_surface(surface)?;
++        let result = self.unmap_surface_internal(surface, true)?;
+         let tiled = matches!(result.1, WorkspaceRestoreData::Tiling(_));
+-        if tiled {
+-            self.tiling_layer.ease_close_reflow();
+-        }
+         if let Some(preview) = preview
+-            && let Some(animation) = std::mem::take(&mut *preview.lock().unwrap()).close(tiled)
++            && let Some(animation) =
++                std::mem::take(&mut *preview.lock().unwrap()).snapshot_animation(tiled)
+         {
+             if self.closing.len() >= 8 {
+                 self.closing.pop_front();
+@@ -731,6 +751,17 @@ impl Workspace {
+     }
+ 
+     pub fn unmap_surface<S>(&mut self, surface: &S) -> Option<(CosmicSurface, WorkspaceRestoreData)>
++    where
++        CosmicSurface: PartialEq<S>,
++    {
++        self.unmap_surface_internal(surface, false)
++    }
++
++    fn unmap_surface_internal<S>(
++        &mut self,
++        surface: &S,
++        closing: bool,
++    ) -> Option<(CosmicSurface, WorkspaceRestoreData)>
+     where
+         CosmicSurface: PartialEq<S>,
+     {
+@@ -787,7 +818,7 @@ impl Workspace {
+         // so we can treat mapped as containing only our surface.
+ 
+         let mapped = mapped.clone();
+-        let layer = self.unmap_element(&mapped)?;
++        let layer = self.unmap_element_internal(&mapped, closing)?;
+         Some((mapped.active_window(), layer))
+     }
+ 
+@@ -1050,7 +1081,14 @@ impl Workspace {
+                     ManagedLayer::Tiling if self.tiling_enabled => {
+                         // should still be mapped in tiling
+                         let geo = self.tiling_layer.element_geometry(elem);
+-                        self.floating_layer.unmap(elem, geo);
++                        if elem.is_maximized(false) && geo.is_some() && !elem.is_stack() {
++                            self.restoring = std::mem::take(&mut *elem.preview.lock().unwrap())
++                                .snapshot_animation(true)
++                                .map(|preview| (elem.clone(), preview));
++                        }
++                        // This is a layer handoff. Passing a target here would
++                        // start a minimize animation over the restored tile.
++                        self.floating_layer.unmap(elem, None);
+                         elem.output_enter(&self.output, elem.bbox());
+                         elem.set_maximized(false);
+                         elem.set_geometry(state.original_geometry.to_global(&self.output));
+@@ -1697,7 +1735,10 @@ impl Workspace {
+ 
+                 let (target_geo, alpha) = match (fullscreen.start_at, fullscreen.ended_at) {
+                     (Some(started), _) => {
+-                        let duration = frame_time.saturating_duration_since(started).as_secs_f64()
++                        let duration = frame_time
++                            .saturating_duration_since(started)
++                            .min(FULLSCREEN_ANIMATION_DURATION)
++                            .as_secs_f64()
+                             / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
+                         (
+                             ease(
+@@ -1711,7 +1752,10 @@ impl Workspace {
+                         )
+                     }
+                     (_, Some(ended)) => {
+-                        let duration = frame_time.saturating_duration_since(ended).as_secs_f64()
++                        let duration = frame_time
++                            .saturating_duration_since(ended)
++                            .min(FULLSCREEN_ANIMATION_DURATION)
++                            .as_secs_f64()
+                             / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
+                         (
+                             ease(
+@@ -1840,6 +1884,21 @@ impl Workspace {
+                 OverviewMode::None => None,
+             };
+ 
++            // The live tile always renders underneath, including during a slow configure.
++            if let Some((mapped, animation)) = &self.restoring
++                && matches!(overview.0, OverviewMode::None)
++                && !mapped.is_maximized(true)
++                && !mapped.is_minimized()
++                && let Some((_, tile)) = self.tiling_layer.mapped().find(|(m, _)| *m == mapped)
++            {
++                animation.draw_restore(
++                    frame_time,
++                    renderer.glow_renderer_mut(),
++                    output_scale,
++                    tile.as_logical().to_physical_precise_round(output_scale),
++                    |texture| push(WorkspaceRenderElement::Backdrop(texture)),
++                );
++            }
+             //tiling surfaces
+             self.tiling_layer.render(
+                 renderer,
+@@ -1923,7 +1982,10 @@ impl Workspace {
+ 
+             let (target_geo, alpha) = match (fullscreen.start_at, fullscreen.ended_at) {
+                 (Some(started), _) => {
+-                    let duration = frame_time.saturating_duration_since(started).as_secs_f64()
++                    let duration = frame_time
++                        .saturating_duration_since(started)
++                        .min(FULLSCREEN_ANIMATION_DURATION)
++                        .as_secs_f64()
+                         / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
+                     (
+                         ease(
+@@ -1937,7 +1999,10 @@ impl Workspace {
+                     )
+                 }
+                 (_, Some(ended)) => {
+-                    let duration = frame_time.saturating_duration_since(ended).as_secs_f64()
++                    let duration = frame_time
++                        .saturating_duration_since(ended)
++                        .min(FULLSCREEN_ANIMATION_DURATION)
++                        .as_secs_f64()
+                         / FULLSCREEN_ANIMATION_DURATION.as_secs_f64();
+                     (
+                         ease(

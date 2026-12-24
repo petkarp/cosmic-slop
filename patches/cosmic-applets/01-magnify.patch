@@ -1,0 +1,267 @@
+diff --git a/cosmic-app-list/src/app.rs b/cosmic-app-list/src/app.rs
+index aa2922b1..2bd96fb4 100755
+--- a/cosmic-app-list/src/app.rs
++++ b/cosmic-app-list/src/app.rs
+@@ -258,16 +258,23 @@ impl DockItem {
+             }
+         };
+ 
++        let image = cosmic_icon.clone().into();
++        let image = if interaction_enabled && applet.panel_type == cosmic::applet::PanelType::Dock {
++            crate::magnify::wrap(image, applet)
++        } else {
++            image
++        };
++
+         let icon_wrapper: Element<_> = match applet.anchor {
+             PanelAnchor::Left => row([
+                 indicator.into(),
+                 horizontal_space().width(Length::Fixed(1.0)).into(),
+-                cosmic_icon.clone().into(),
++                image,
+             ])
+             .align_y(Alignment::Center)
+             .into(),
+             PanelAnchor::Right => row([
+-                cosmic_icon.clone().into(),
++                image,
+                 horizontal_space().width(Length::Fixed(1.0)).into(),
+                 indicator.into(),
+             ])
+@@ -276,12 +283,12 @@ impl DockItem {
+             PanelAnchor::Top => column([
+                 indicator.into(),
+                 vertical_space().height(Length::Fixed(1.0)).into(),
+-                cosmic_icon.clone().into(),
++                image,
+             ])
+             .align_x(Alignment::Center)
+             .into(),
+             PanelAnchor::Bottom => column([
+-                cosmic_icon.clone().into(),
++                image,
+                 vertical_space().height(Length::Fixed(1.0)).into(),
+                 indicator.into(),
+             ])
+diff --git a/cosmic-app-list/src/lib.rs b/cosmic-app-list/src/lib.rs
+index 51079cc4..7ce78fd6 100644
+--- a/cosmic-app-list/src/lib.rs
++++ b/cosmic-app-list/src/lib.rs
+@@ -3,6 +3,7 @@
+ 
+ mod app;
+ mod localize;
++mod magnify;
+ mod wayland_handler;
+ mod wayland_subscription;
+ 
+diff --git a/cosmic-app-list/src/magnify.rs b/cosmic-app-list/src/magnify.rs
+new file mode 100644
+index 00000000..27c88745
+--- /dev/null
++++ b/cosmic-app-list/src/magnify.rs
+@@ -0,0 +1,204 @@
++// SPDX-License-Identifier: GPL-3.0-only
++//! Only the image grows. Button, running indicator, DnD and dock targets stay fixed.
++use cosmic::{
++    Element, Renderer, Theme,
++    applet::{Context, cosmic_panel_config::PanelAnchor},
++    iced::{
++        Event, Length, Rectangle, Size,
++        advanced::{
++            Clipboard, Layout, Shell, Widget, layout, mouse, renderer,
++            widget::{Tree, tree},
++        },
++        window,
++    },
++};
++use std::time::Instant;
++
++#[derive(Default)]
++struct Lens {
++    amount: f32,
++    last: Option<Instant>,
++}
++
++fn strength(distance: f32, pitch: f32) -> f32 {
++    let x = (distance.abs() / (1.75 * pitch.max(1.))).min(1.);
++    (1. - x * x).powi(2)
++}
++
++impl Lens {
++    fn advance(&mut self, now: Instant, target: f32) -> bool {
++        let dt = self
++            .last
++            .map_or(0., |t| now.saturating_duration_since(t).as_secs_f32());
++        let rate = if target > self.amount { 26. } else { 20. };
++        self.amount += (target - self.amount) * (1. - (-dt * rate).exp());
++        if (target - self.amount).abs() < 0.01 {
++            self.amount = target;
++            self.last = None;
++            false
++        } else {
++            self.last = Some(now);
++            true
++        }
++    }
++}
++
++struct Magnify<'a, M> {
++    icon: Element<'a, M>,
++    anchor: PanelAnchor,
++    pitch: f32,
++    growth: f32,
++}
++
++pub fn wrap<'a, M: 'a>(icon: Element<'a, M>, ctx: &Context) -> Element<'a, M> {
++    let (major, cross) = ctx.suggested_padding(false);
++    let size = f32::from(ctx.suggested_size(false).0);
++    Element::new(Magnify {
++        icon,
++        anchor: ctx.anchor.clone(),
++        pitch: size + 2. * f32::from(major) + ctx.spacing as f32,
++        growth: f32::from(cross.min(major * 2)).min(size * 0.3),
++    })
++}
++
++fn expanded(mut b: Rectangle, anchor: &PanelAnchor, grow: f32) -> Rectangle {
++    b.width += grow;
++    b.height += grow;
++    match anchor {
++        PanelAnchor::Bottom => {
++            b.x -= grow / 2.;
++            b.y -= grow;
++        }
++        PanelAnchor::Top => b.x -= grow / 2.,
++        PanelAnchor::Left => b.y -= grow / 2.,
++        PanelAnchor::Right => {
++            b.x -= grow;
++            b.y -= grow / 2.;
++        }
++    }
++    b
++}
++
++impl<M> Widget<M, Theme, Renderer> for Magnify<'_, M> {
++    fn tag(&self) -> tree::Tag {
++        tree::Tag::of::<Lens>()
++    }
++    fn state(&self) -> tree::State {
++        tree::State::new(Lens::default())
++    }
++    fn children(&self) -> Vec<Tree> {
++        vec![Tree::new(&self.icon)]
++    }
++    fn diff(&mut self, tree: &mut Tree) {
++        tree.diff_children(std::slice::from_mut(&mut self.icon));
++    }
++    fn size(&self) -> Size<Length> {
++        self.icon.as_widget().size()
++    }
++    fn layout(
++        &mut self,
++        tree: &mut Tree,
++        renderer: &Renderer,
++        limits: &layout::Limits,
++    ) -> layout::Node {
++        self.icon
++            .as_widget_mut()
++            .layout(&mut tree.children[0], renderer, limits)
++    }
++    fn update(
++        &mut self,
++        tree: &mut Tree,
++        event: &Event,
++        layout: Layout<'_>,
++        cursor: mouse::Cursor,
++        _: &Renderer,
++        _: &mut dyn Clipboard,
++        shell: &mut Shell<'_, M>,
++        _: &Rectangle,
++    ) {
++        let now = match event {
++            Event::Window(window::Event::RedrawRequested(t)) => *t,
++            Event::Mouse(
++                mouse::Event::CursorMoved { .. }
++                | mouse::Event::CursorEntered
++                | mouse::Event::CursorLeft,
++            ) => Instant::now(),
++            _ => return,
++        };
++        let b = layout.bounds();
++        let target = cursor.position().map_or(0., |p| {
++            strength(
++                match self.anchor {
++                    PanelAnchor::Bottom | PanelAnchor::Top => p.x - b.center_x(),
++                    _ => p.y - b.center_y(),
++                },
++                self.pitch,
++            )
++        });
++        let lens = tree.state.downcast_mut::<Lens>();
++        let old = lens.amount;
++        if lens.advance(now, target) || (old != lens.amount && matches!(event, Event::Mouse(_))) {
++            shell.request_redraw();
++        }
++    }
++    fn draw(
++        &self,
++        tree: &Tree,
++        r: &mut Renderer,
++        theme: &Theme,
++        style: &renderer::Style,
++        layout: Layout<'_>,
++        cursor: mouse::Cursor,
++        viewport: &Rectangle,
++    ) {
++        let amount = tree.state.downcast_ref::<Lens>().amount;
++        let b = expanded(layout.bounds(), &self.anchor, self.growth * amount);
++        let node = layout::Node::new(b.size()).move_to(b.position());
++        self.icon.as_widget().draw(
++            &tree.children[0],
++            r,
++            theme,
++            style,
++            Layout::new(&node).with_virtual_offset(layout.virtual_offset()),
++            cursor,
++            viewport,
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::time::Duration;
++    #[test]
++    fn neighbor_falloff() {
++        assert_eq!(strength(0., 64.), 1.);
++        assert!((0.4..0.5).contains(&strength(64., 64.)));
++        assert_eq!(strength(-64., 64.), strength(64., 64.));
++        assert_eq!(strength(128., 64.), 0.);
++    }
++    #[test]
++    fn stays_in_slot() {
++        let b = Rectangle {
++            x: 12.,
++            y: 8.,
++            width: 40.,
++            height: 40.,
++        };
++        let r = expanded(b, &PanelAnchor::Bottom, 8.);
++        assert_eq!((r.x, r.y, r.width, r.height), (8., 0., 48., 48.));
++        assert_eq!(r.y + r.height, b.y + b.height);
++    }
++    #[test]
++    fn reverses_and_stops() {
++        let mut l = Lens::default();
++        let t = Instant::now();
++        assert!(l.advance(t, 1.));
++        assert!(l.advance(t + Duration::from_millis(50), 1.));
++        let a = l.amount;
++        assert!(l.advance(t + Duration::from_millis(65), 0.));
++        assert!(l.amount < a && l.amount > 0.);
++        assert!(!l.advance(t + Duration::from_secs(1), 0.));
++        assert_eq!(l.amount, 0.);
++    }
++}

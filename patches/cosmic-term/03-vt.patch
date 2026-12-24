@@ -1,0 +1,3977 @@
+diff --git a/.github/workflows/rust-checks.yml b/.github/workflows/rust-checks.yml
+index ebcdd80..d723c46 100644
+--- a/.github/workflows/rust-checks.yml
++++ b/.github/workflows/rust-checks.yml
+@@ -35,13 +35,20 @@ jobs:
+       - name: Install system dependencies
+         run: |
+           sudo apt-get update
+-          sudo apt-get install -y pkg-config libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libglvnd-dev libinput-dev libvulkan-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libasound2-dev libdbus-1-dev
++          sudo apt-get install -y pkg-config libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libglvnd-dev libinput-dev libvulkan-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libasound2-dev libdbus-1-dev libpng-dev
+ 
+       - name: Install Rust
+         uses: dtolnay/rust-toolchain@stable
+         with:
+           components: clippy
+ 
++      - name: Build libghostty-vt
++        run: |
++          curl -fsSL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
++          echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
++          tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
++          ZIG="$RUNNER_TEMP/zig-x86_64-linux-0.17.0/zig" scripts/build-ghostty.sh
++
+       - name: Run Clippy
+         run: cargo clippy --all-targets --all-features -- -D warnings
+ 
+@@ -55,12 +62,19 @@ jobs:
+       - name: Install system dependencies
+         run: |
+           sudo apt-get update
+-          sudo apt-get install -y pkg-config libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libglvnd-dev libinput-dev libvulkan-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libasound2-dev libdbus-1-dev
++          sudo apt-get install -y pkg-config libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libglvnd-dev libinput-dev libvulkan-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libasound2-dev libdbus-1-dev libpng-dev
+ 
+       - name: Install Rust
+         uses: dtolnay/rust-toolchain@stable
+         with:
+           components: clippy
+ 
++      - name: Build libghostty-vt
++        run: |
++          curl -fsSL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
++          echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
++          tar -xf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
++          ZIG="$RUNNER_TEMP/zig-x86_64-linux-0.17.0/zig" scripts/build-ghostty.sh
++
+       - name: Run Tests
+         run: cargo test --all-targets --all-features
+diff --git a/Cargo.lock b/Cargo.lock
+index 333cddb..164cc08 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -142,31 +142,6 @@ dependencies = [
+  "memchr",
+ ]
+ 
+-[[package]]
+-name = "alacritty_terminal"
+-version = "0.26.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "bda177466b9524d59f1b12f0dd30b68696788e9992a7e959021c4a0ed96fcf59"
+-dependencies = [
+- "base64 0.22.1",
+- "bitflags 2.13.2",
+- "home",
+- "libc",
+- "log",
+- "miow",
+- "parking_lot",
+- "piper",
+- "polling",
+- "regex-automata",
+- "rustix 1.1.6",
+- "rustix-openpty",
+- "serde",
+- "signal-hook",
+- "unicode-width",
+- "vte",
+- "windows-sys 0.59.0",
+-]
+-
+ [[package]]
+ name = "aliasable"
+ version = "0.1.3"
+@@ -1474,7 +1449,7 @@ dependencies = [
+ name = "cosmic-term"
+ version = "1.12.0"
+ dependencies = [
+- "alacritty_terminal",
++ "bitflags 2.13.2",
+  "cc",
+  "clap_lex",
+  "cosmic-files",
+@@ -1488,11 +1463,14 @@ dependencies = [
+  "libcosmic",
+  "log",
+  "open",
++ "parking_lot",
+  "paste",
+  "polling",
+  "regex",
+  "ron",
+  "rust-embed",
++ "rustix 1.1.6",
++ "rustix-openpty",
+  "secret-service",
+  "secstr",
+  "serde",
+@@ -1500,6 +1478,7 @@ dependencies = [
+  "thiserror 2.0.21",
+  "tokio",
+  "url",
++ "vte",
+  "x11rb",
+  "xdgen",
+ ]
+@@ -2797,15 +2776,6 @@ dependencies = [
+  "digest",
+ ]
+ 
+-[[package]]
+-name = "home"
+-version = "0.5.12"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cc627f471c528ff0c4a49e1d5e60450c8f6461dd6d10ba9dcd3a61d3dff7728d"
+-dependencies = [
+- "windows-sys 0.61.2",
+-]
+-
+ [[package]]
+ name = "hybrid-array"
+ version = "0.4.15"
+@@ -4553,15 +4523,6 @@ dependencies = [
+  "windows-sys 0.61.2",
+ ]
+ 
+-[[package]]
+-name = "miow"
+-version = "0.6.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "536bfad37a309d62069485248eeaba1e8d9853aaf951caaeaed0585a95346f08"
+-dependencies = [
+- "windows-sys 0.61.2",
+-]
+-
+ [[package]]
+ name = "mod_use"
+ version = "0.2.3"
+@@ -6360,16 +6321,6 @@ version = "2.0.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+ 
+-[[package]]
+-name = "signal-hook"
+-version = "0.4.6"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "49f7447afd772ca79ad17ae0a3972a6b0df0cb4b80990fd82707593e9e012a74"
+-dependencies = [
+- "libc",
+- "signal-hook-registry",
+-]
+-
+ [[package]]
+ name = "signal-hook-registry"
+ version = "1.4.9"
+@@ -7317,7 +7268,6 @@ dependencies = [
+  "cursor-icon",
+  "log",
+  "memchr",
+- "serde",
+ ]
+ 
+ [[package]]
+diff --git a/Cargo.toml b/Cargo.toml
+index 1a02600..b22daa5 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,8 +7,12 @@ license = "GPL-3.0-only"
+ rust-version = "1.93"
+ 
+ [dependencies]
+-polling = { version = "3", optional = true }
+-alacritty_terminal = "0.26.0"
++polling = "3"
++bitflags = "2"
++parking_lot = "0.12"
++rustix = { version = "1", features = ["fs", "process", "stdio", "termios"] }
++rustix-openpty = "0.2"
++vte = { version = "0.15", features = ["ansi"] }
+ hex_color = { version = "3", features = ["serde"] }
+ indexmap = "2"
+ log = "0.4"
+@@ -65,11 +69,12 @@ x11rb = "0.13"
+ fork = "0.12"
+ 
+ [build-dependencies]
+-cc = { version = "1", optional = true }
++cc = "1"
+ xdgen = "0.1"
+ 
+ [features]
+-ghostty-graphics = ["dep:cc", "dep:polling", "wgpu"]
++# Compatibility with build commands from the graphics prototype.
++ghostty-graphics = ["wgpu"]
+ default = ["dbus-config", "wgpu", "wayland", "password_manager"]
+ dbus-config = ["libcosmic/dbus-config"]
+ wgpu = ["libcosmic/wgpu", "cosmic-files/wgpu"]
+diff --git a/README.md b/README.md
+index 8af9422..22eb487 100644
+--- a/README.md
++++ b/README.md
+@@ -1,5 +1,8 @@
+ # cosmic-term
+-COSMIC terminal emulator, built using [alacritty\_terminal](https://docs.rs/alacritty_terminal) that is provided by the [alacritty](https://github.com/alacritty/alacritty) project. `cosmic-term` provides bidirectional rendering and ligatures with a custom renderer based on [cosmic-text](https://github.com/pop-os/cosmic-text).
++COSMIC Terminal uses [libghostty-vt](https://lib.ghostty.org/vt/) for terminal
++emulation. Each tab owns a single Ghostty session for text, scrollback,
++terminal modes, replies, and Kitty images. Rustix provides the PTY and
++[cosmic-text](https://github.com/pop-os/cosmic-text) shapes the text.
+ 
+ The `wgpu` feature, enabled by default, supports GPU rendering using `glyphon`
+ and `wgpu`. If `wgpu` is not enabled or fails to initialize, then rendering falls
+@@ -19,40 +22,43 @@ original pane. If that pane has closed, the tab goes to the focused
+ pane in the main window. Windows opened separately with **New window** run in
+ their own processes and cannot exchange tabs.
+ 
+-## Experimental Kitty graphics on Linux
++## Building on Linux
+ 
+-The optional `ghostty-graphics` feature sends each tab's PTY output to
+-libghostty-vt for image placement and to Alacritty for text and input.
+-COSMIC draws the images with its existing renderer. This uses additional
+-memory and CPU for the second terminal state. The two grids can diverge
+-on complex reflows or cursor operations.
+-
+-To build, install the libpng development headers and use Zig 0.17.0 in a
+-[Ghostty checkout](https://github.com/ghostty-org/ghostty/tree/d898337d17433100ae042a47a91934160f80c758)
+-at commit `d898337d17433100ae042a47a91934160f80c758`.
++In addition to the COSMIC development dependencies, install a C compiler,
++Git, the libpng development headers and Zig 0.17.0. Run these commands
++from the repository root.
+ 
+ ```sh
+-# In Ghostty
+-zig build -Demit-lib-vt -Doptimize=ReleaseFast
+-
+-# In cosmic-term
+-export GHOSTTY_VT_PREFIX=/absolute/path/to/ghostty/zig-out
+-cargo test --locked --features ghostty-graphics
+-cargo run --locked --features ghostty-graphics
++scripts/build-ghostty.sh
++cargo test --locked
++cargo run --locked
+ ```
+ 
+-The build also looks in `target/ghostty` for `include/ghostty/vt.h` and
+-`lib/libghostty-vt.a` if the environment variable is unset. Ghostty is
+-linked statically.
++The script checks out the pinned Ghostty source and builds a static VT
++library in `target/ghostty`. Set `ZIG` to an absolute executable path if
++Zig 0.17.0 is outside your PATH. Rerun the script after `cargo clean`.
++
++To use an existing build, set `GHOSTTY_VT_PREFIX` to the absolute path
++of its `zig-out` directory. The C bridge targets Ghostty revision
++[`d898337`](https://github.com/ghostty-org/ghostty/tree/d898337d17433100ae042a47a91934160f80c758).
++The prefix must contain `include/ghostty/vt.h` and `lib/libghostty-vt.a`.
++
++## Kitty graphics
+ 
+ Run `python3 examples/ghostty-graphics/demo.py` from the repository in
+ the new terminal to show a color chart. Pass a PNG path to show a picture.
+ With Kitty tools installed, try `kitten icat image.png`.
+ 
+-The feature supports direct RGB, RGBA and PNG transfers, including chunked
++The terminal supports direct RGB, RGBA and PNG transfers, including chunked
+ data. Use `--transfer-mode=stream` for clients that need an explicit mode.
+-File and shared memory transfers are disabled. Animation playback and the
+-Kitty keyboard protocol are outside the scope of this feature.
++File and shared memory transfers are disabled. Animation playback is unsupported.
++
++## Kitty keyboard protocol
++
++Applications can enable the Kitty keyboard protocol independently in each tab.
++This lets them distinguish Shift+Enter from Enter and Ctrl+I from Tab, and
++request key repeats and releases. COSMIC Terminal shortcuts take priority.
++When an application disables the protocol, regular terminal input resumes.
+ 
+ ## Color Schemes
+ 
+diff --git a/build.rs b/build.rs
+index 2e5b4bc..2c7bec9 100644
+--- a/build.rs
++++ b/build.rs
+@@ -2,7 +2,6 @@ use std::{env, fs, path::PathBuf};
+ use xdgen::{App, Context, FluentString};
+ 
+ fn main() {
+-    #[cfg(feature = "ghostty-graphics")]
+     {
+         println!("cargo:rerun-if-env-changed=GHOSTTY_VT_PREFIX");
+         let prefix = env::var_os("GHOSTTY_VT_PREFIX")
+diff --git a/debian/control b/debian/control
+index d19f08c..5498c54 100644
+--- a/debian/control
++++ b/debian/control
+@@ -9,6 +9,7 @@ Build-Depends:
+     pkg-config,
+     rust-all,
+     libxkbcommon-dev,
++    libpng-dev,
+ Standards-Version: 4.6.2
+ Homepage: https://github.com/pop-os/cosmic-term
+ 
+diff --git a/examples/ghostty-graphics/README.md b/examples/ghostty-graphics/README.md
+index 016feea..838ba58 100644
+--- a/examples/ghostty-graphics/README.md
++++ b/examples/ghostty-graphics/README.md
+@@ -23,4 +23,4 @@ the empty final frame. The small binary stream between the two programs
+ is specific to this fixture.
+ 
+ This does not test a PTY, interactive applications, PNG decoding, text
+-compositing, or tab state. The terminal still uses alacritty_terminal.
++compositing, or tab state. Run `cargo test --locked` for the terminal integration tests.
+diff --git a/flake.nix b/flake.nix
+index 899f294..da655ff 100644
+--- a/flake.nix
++++ b/flake.nix
+@@ -26,6 +26,7 @@
+               freetype
+               libglvnd
+               libinput
++              libpng
+               libxkbcommon
+               vulkan-loader
+               wayland
+diff --git a/scripts/build-ghostty.sh b/scripts/build-ghostty.sh
+new file mode 100755
+index 0000000..4aef7cd
+--- /dev/null
++++ b/scripts/build-ghostty.sh
+@@ -0,0 +1,21 @@
++#!/usr/bin/env bash
++# Build the VT library used by the Rust/C bridge. No system install required.
++set -euo pipefail
++cd "$(dirname "$0")/.."
++rev=d898337d17433100ae042a47a91934160f80c758
++zig=${ZIG:-zig}
++if [[ "$("$zig" version)" != 0.17.0 ]]; then
++    echo 'Set ZIG to the absolute path of Zig 0.17.0.' >&2
++    exit 1
++fi
++root="$PWD/target"
++src="$root/ghostty-src-$rev"
++if [[ ! -d "$src/.git" ]]; then
++    git init -q "$src"
++fi
++if ! git -C "$src" cat-file -e "$rev^{commit}" 2>/dev/null; then
++    git -C "$src" fetch --depth 1 https://github.com/ghostty-org/ghostty.git "$rev"
++fi
++git -C "$src" checkout --detach "$rev"
++cd "$src"
++"$zig" build -Demit-lib-vt -Doptimize=ReleaseFast --prefix "$root/ghostty"
+diff --git a/src/ghostty.c b/src/ghostty.c
+index b41fa32..03aac95 100644
+--- a/src/ghostty.c
++++ b/src/ghostty.c
+@@ -6,11 +6,16 @@
+ 
+ typedef struct {
+     GhosttyTerminal term;
++    GhosttySizeReportSize size;
++    void *events;
++    GhosttyKeyEncoder encoder;
++    GhosttyKeyEvent key;
+     GhosttyRenderState state;
+     GhosttyRenderStateImageIterator iter;
+-} Graphics;
++} Session;
+ 
+ #define LIMIT (64u * 1024 * 1024)
++#define HISTORY_BYTES (256u * 1024 * 1024)
+ 
+ static bool decode_png(void *ctx, const GhosttyAllocator *allocator,
+                        const uint8_t *bytes, size_t len, GhosttySysImage *out) {
+@@ -37,29 +42,89 @@ bool ct_init(void) {
+     return ghostty_sys_set(GHOSTTY_SYS_OPT_DECODE_PNG, (const void *)decode_png) == GHOSTTY_SUCCESS;
+ }
+ 
+-extern void ct_reply(void *, const uint8_t *, size_t);
++extern void ct_event(void *, unsigned, const uint8_t *, size_t);
+ 
+ static void reply(GhosttyTerminal term, void *ctx, const uint8_t *data, size_t len) {
+     (void)term;
+-    // The existing terminal already answers all non-graphics queries.
+-    if (len >= 5 && !memcmp(data, "\033_G", 3)) ct_reply(ctx, data, len);
++    ct_event(((Session *)ctx)->events, 0, data, len);
+ }
+ 
+-void ct_free(Graphics *g) {
++static void title(GhosttyTerminal term, void *ctx) {
++    GhosttyString text = {0};
++    if (!ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_TITLE, &text))
++        ct_event(((Session *)ctx)->events, 1, text.ptr, text.len);
++}
++
++static void bell(GhosttyTerminal term, void *ctx) {
++    (void)term;
++    ct_event(((Session *)ctx)->events, 2, NULL, 0);
++}
++
++static void clipboard(GhosttyTerminal term, void *ctx, const GhosttyClipboardWrite *request) {
++    (void)term;
++    GhosttyClipboardWriteReply response = GHOSTTY_INIT_SIZED(GhosttyClipboardWriteReply);
++    response.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED;
++    if (request->location == GHOSTTY_CLIPBOARD_LOCATION_STANDARD) {
++        if (!request->contents_len) {
++            ct_event(((Session *)ctx)->events, 3, NULL, 0);
++            response.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
++        }
++        for (size_t i = 0; i < request->contents_len; i++) {
++            GhosttyClipboardContent c = request->contents[i];
++            if (c.mime.len >= 10 && !memcmp(c.mime.ptr, "text/plain", 10)) {
++                ct_event(((Session *)ctx)->events, 3, c.data.ptr, c.data.len);
++                response.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
++                break;
++            }
++        }
++    }
++    request->reply(request, &response);
++}
++
++static bool dimensions(GhosttyTerminal term, void *ctx, GhosttySizeReportSize *out) {
++    (void)term;
++    *out = ((Session *)ctx)->size;
++    return true;
++}
++
++static bool attributes(GhosttyTerminal term, void *ctx, GhosttyDeviceAttributes *out) {
++    (void)term;
++    (void)ctx;
++    *out = (GhosttyDeviceAttributes){
++        .primary = {.conformance_level = 62, .features = {22}, .num_features = 1},
++        .secondary = {.device_type = 1, .firmware_version = 112},
++    };
++    return true;
++}
++
++void ct_free(Session *g) {
++    if (g->key) ghostty_key_event_free(g->key);
++    if (g->encoder) ghostty_key_encoder_free(g->encoder);
+     if (g->iter) ghostty_render_state_image_iterator_free(g->iter);
+     if (g->state) ghostty_render_state_free(g->state);
+     if (g->term) ghostty_terminal_free(g->term);
+     free(g);
+ }
+ 
+-Graphics *ct_new(void *ctx, uint16_t cols, uint16_t rows) {
+-    Graphics *g = calloc(1, sizeof(*g));
++Session *ct_new(void *ctx, uint16_t cols, uint16_t rows, size_t history) {
++    Session *g = calloc(1, sizeof(*g));
+     if (!g) return NULL;
++    g->events = ctx;
+     uint64_t limit = LIMIT;
++    size_t bytes = HISTORY_BYTES;
+     if (ghostty_terminal_new(NULL, &g->term, cols, rows) ||
+-        ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_USERDATA, ctx) ||
++        ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_USERDATA, g) ||
++        ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes) ||
++        ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &history) ||
++        ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, (const void *)title) ||
++        ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_BELL, (const void *)bell) ||
++        ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, (const void *)clipboard) ||
++        ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_SIZE, (const void *)dimensions) ||
++        ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES, (const void *)attributes) ||
+         ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)reply) ||
+         ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &limit) ||
++        ghostty_key_encoder_new(NULL, &g->encoder) ||
++        ghostty_key_event_new(NULL, &g->key) ||
+         ghostty_render_state_new(NULL, &g->state) ||
+         ghostty_render_state_image_iterator_new(NULL, &g->iter)) {
+         ct_free(g);
+@@ -68,42 +133,163 @@ Graphics *ct_new(void *ctx, uint16_t cols, uint16_t rows) {
+     return g;
+ }
+ 
+-void ct_resize(Graphics *g, uint16_t cols, uint16_t rows, uint16_t w, uint16_t h) {
+-    ghostty_terminal_resize(g->term, cols, rows, w, h);
++bool ct_resize(Session *g, uint16_t cols, uint16_t rows, uint16_t w, uint16_t h) {
++    if (ghostty_terminal_resize(g->term, cols, rows, w, h)) return false;
++    g->size = (GhosttySizeReportSize){rows, cols, w, h};
++    return true;
+ }
+ 
+-void ct_write(Graphics *g, const uint8_t *bytes, size_t len) {
++void ct_write(Session *g, const uint8_t *bytes, size_t len) {
+     ghostty_terminal_vt_write(g->term, bytes, len);
+ }
+ 
++bool ct_kitty_keyboard(Session *g) {
++    GhosttyKittyKeyFlags flags = 0;
++    return !ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS, &flags)
++        && flags != GHOSTTY_KITTY_KEY_DISABLED;
++}
++
++// Matching KeyInput in keyboard.rs. Text is borrowed only during encoding.
+ typedef struct {
+-    uint64_t history;
+-    uint16_t x, y;
+-} Cursor;
++    const uint8_t *text;
++    size_t len;
++    uint32_t key, action, unshifted;
++    uint16_t mods, consumed;
++} KeyInput;
++
++size_t ct_encode_key(Session *g, const KeyInput *input, uint8_t *buf, size_t capacity) {
++    GhosttyKeyEvent key = g->key;
++    if (ghostty_key_encoder_set_from_terminal(g->encoder, g->term) ||
++        ghostty_key_event_set_action(key, (GhosttyKeyAction)input->action) ||
++        ghostty_key_event_set_key(key, (GhosttyKey)input->key) ||
++        ghostty_key_event_set_mods(key, input->mods) ||
++        ghostty_key_event_set_consumed_mods(key, input->consumed) ||
++        ghostty_key_event_set_unshifted_codepoint(key, input->unshifted) ||
++        ghostty_key_event_set_utf8(key, (GhosttyString){.ptr=input->text, .len=input->len}))
++        return SIZE_MAX;
++    size_t len = 0;
++    GhosttyResult result = ghostty_key_encoder_encode(g->encoder, key, buf, capacity, &len);
++    ghostty_key_event_set_utf8(key, (GhosttyString){0});
++    return result == GHOSTTY_SUCCESS || result == GHOSTTY_OUT_OF_SPACE ? len : SIZE_MAX;
++}
++
++bool ct_mode(Session *g, uint16_t number) {
++    GhosttyTerminalModeConfig mode = {.mode = ghostty_mode_new(number, false)};
++    return !ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_MODE, &mode) && mode.value;
++}
+ 
+-Cursor ct_cursor(Graphics *g) {
+-    Cursor cursor = {0};
++bool ct_alternate(Session *g) {
++    GhosttyTerminalScreen screen;
++    return !ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen) &&
++           screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE;
++}
++
++void ct_bar(Session *g, uint64_t *history, uint64_t *offset) {
+     GhosttyTerminalScrollbar bar = {0};
+-    ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_CURSOR_X, &cursor.x);
+-    ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &cursor.y);
+     ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar);
+-    cursor.history = bar.total;
+-    return cursor;
++    *history = bar.total > bar.len ? bar.total - bar.len : 0;
++    *offset = *history > bar.offset ? *history - bar.offset : 0;
+ }
+ 
+-bool ct_frame(Graphics *g, size_t offset) {
+-    GhosttyTerminalScrollbar bar = {0};
+-    if (ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar)) return false;
+-    size_t bottom = bar.total > bar.len ? bar.total - bar.len : 0;
+-    size_t row = bottom > offset ? bottom - offset : 0;
+-    if (bar.offset != row) {
+-        GhosttyTerminalScrollViewport scroll = {
+-            .tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW, .value.row = row
+-        };
+-        if (ghostty_terminal_scroll_viewport(g->term, scroll)) return false;
++void ct_scroll(Session *g, size_t row) {
++    GhosttyTerminalScrollViewport scroll = {
++        .tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW, .value.row = row
++    };
++    ghostty_terminal_scroll_viewport(g->term, scroll);
++}
++
++void ct_clear_history(Session *g) {
++    // A line limit only prunes whole pages. Disabling storage clears even
++    // history that shares a page with the active screen.
++    size_t zero = 0, bytes = HISTORY_BYTES;
++    ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &zero);
++    ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes);
++}
++
++void ct_colors(Session *g, const GhosttyColorRgb *colors) {
++    ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, colors);
++    ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, colors+256);
++    ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, colors+257);
++}
++
++bool ct_cursor_color(Session *g, GhosttyColorRgb *color) {
++    return !ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_COLOR_CURSOR, color);
++}
++
++bool ct_frame(Session *g, uint16_t *x, uint16_t *y, unsigned *style) {
++    GhosttyCursorStyle cursor = GHOSTTY_CURSOR_STYLE_BLOCK;
++    bool visible = false;
++    if (ghostty_render_state_update(g->state, g->term)) return false;
++    ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_CURSOR_X, x);
++    ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_CURSOR_Y, y);
++    ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE, &visible);
++    ghostty_render_state_get(g->state, GHOSTTY_RENDER_STATE_DATA_CURSOR_VISUAL_STYLE, &cursor);
++    *style = visible ? (unsigned)cursor : 4;
++    return !ghostty_render_state_get(g->state, GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR, &g->iter);
++}
++
++typedef struct {
++    uint32_t codepoint;
++    GhosttyStyle style;
++    uint8_t width, extras;
++} GridCell;
++
++_Static_assert(sizeof(GhosttyStyle) == 16, "Unexpected Ghostty style ABI");
++_Static_assert(sizeof(GridCell) == 24, "Unexpected grid cell ABI");
++
++static bool grid_ref(Session *g, uint32_t row, uint16_t col, GhosttyGridRef *ref) {
++    GhosttyPoint point = {.tag = GHOSTTY_POINT_TAG_SCREEN, .value.coordinate = { .x = col, .y = row }};
++    return !ghostty_terminal_grid_ref(g->term, point, ref);
++}
++
++// The page reference remains valid while the caller owns the session lock.
++bool ct_row(Session *g, uint32_t row, GridCell *cells, size_t cols, bool *wrap) {
++    GhosttyGridRef ref;
++    if (cols != g->size.columns || !grid_ref(g, row, 0, &ref)) return false;
++    GhosttyRow line;
++    if (ghostty_grid_ref_row(&ref, &line)) return false;
++    ghostty_row_get(line, GHOSTTY_ROW_DATA_WRAP, wrap);
++    memset(cells, 0, cols * sizeof(*cells));
++    for (size_t i = 0; i < cols; i++) {
++        ref.x = i;
++        GhosttyCell cell;
++        if (ghostty_grid_ref_cell(&ref, &cell)) return false;
++        GhosttyCellContentTag tag;
++        GhosttyCellWide wide;
++        bool styled, link;
++        GridCell *c = &cells[i];
++        if (ghostty_cell_get_multi(cell, 5, (GhosttyCellData[]){
++            GHOSTTY_CELL_DATA_CODEPOINT, GHOSTTY_CELL_DATA_CONTENT_TAG,
++            GHOSTTY_CELL_DATA_WIDE, GHOSTTY_CELL_DATA_HAS_STYLING, GHOSTTY_CELL_DATA_HAS_HYPERLINK},
++            (void *[]){&c->codepoint, &tag, &wide, &styled, &link}, NULL)) return false;
++        c->width = wide;
++        c->extras = (tag == GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME) | (link << 1);
++        if (styled) ghostty_grid_ref_style(&ref, &c->style);
++        if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) {
++            c->style.bg_color.tag = GHOSTTY_STYLE_COLOR_PALETTE;
++            ghostty_cell_get(cell, GHOSTTY_CELL_DATA_COLOR_PALETTE, &c->style.bg_color.value.palette);
++        } else if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) {
++            c->style.bg_color.tag = GHOSTTY_STYLE_COLOR_RGB;
++            ghostty_cell_get(cell, GHOSTTY_CELL_DATA_COLOR_RGB, &c->style.bg_color.value.rgb);
++        }
+     }
+-    return !ghostty_render_state_update(g->state, g->term) &&
+-           !ghostty_render_state_get(g->state, GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR, &g->iter);
++    return true;
++}
++
++size_t ct_uri(Session *g, uint32_t row, uint16_t col, uint8_t *buf, size_t len) {
++    GhosttyGridRef ref;
++    size_t written = 0;
++    if (!grid_ref(g, row, col, &ref)) return 0;
++    ghostty_grid_ref_hyperlink_uri(&ref, buf, len, &written);
++    return written;
++}
++
++size_t ct_graphemes(Session *g, uint32_t row, uint16_t col, uint32_t *buf, size_t len) {
++    GhosttyGridRef ref;
++    size_t written = 0;
++    if (!grid_ref(g, row, col, &ref)) return 0;
++    ghostty_grid_ref_graphemes(&ref, buf, len, &written);
++    return written;
+ }
+ 
+ // Pointers returned here are borrowed until the next Ghostty operation.
+@@ -116,7 +302,7 @@ typedef struct {
+     uint32_t dx, dy, w, h, sx, sy, sw, sh;
+ } Placement;
+ 
+-bool ct_next(Graphics *g, Placement *p) {
++bool ct_next(Session *g, Placement *p) {
+     while (ghostty_render_state_image_iterator_next(g->iter)) {
+         GhosttyImageLayer layer;
+         const GhosttyRenderStateImageData keys[] = {
+diff --git a/src/ghostty.rs b/src/ghostty.rs
+index c0851f7..06f46e5 100644
+--- a/src/ghostty.rs
++++ b/src/ghostty.rs
+@@ -1,30 +1,36 @@
+-//! Per-session Kitty graphics. Ghostty mirrors the PTY so it can resolve
+-//! placements against the terminal grid, including alternate screens.
+-use crate::terminal::{EventProxy, Size};
+-use alacritty_terminal::{
+-    event::{Event, EventListener, OnResize, WindowSize},
+-    tty::{ChildEvent, EventedPty, EventedReadWrite, Pty},
++//! Ghostty owns the parser, screen, scrollback and images. Only a viewport
++//! worth of styled cells is copied for COSMIC's text shaping.
++use crate::terminal::{EventProxy, Size, TerminalScroll};
++use crate::{
++    keyboard::{KeyInput, Stroke},
++    pty::WindowSize,
++    screen::{Cell, Colors, Column, Flags, Line, Point, Side, TermMode},
++    terminal::Event,
+ };
+ use cosmic::iced::core::{
+     Rectangle,
+     image::{Handle, Image, Renderer as _},
++    keyboard::key::Physical,
+     renderer::Renderer as _,
+ };
+-use polling::{PollMode, Poller};
++use regex::Regex;
+ use std::{
+-    collections::HashMap,
+-    ffi::c_void,
+-    io::{self, Read},
+-    ptr::NonNull,
+-    sync::{Arc, Mutex, OnceLock},
++    collections::HashMap, ffi::c_void, io, ops::RangeInclusive, ptr::NonNull, sync::OnceLock,
+ };
++use vte::ansi::{Color, CursorShape, Rgb};
+ 
++type Raw = *mut c_void;
+ #[repr(C)]
+-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+-struct Cursor {
+-    history: u64,
+-    x: u16,
+-    y: u16,
++#[derive(Clone, Copy, Default)]
++struct GridCell {
++    codepoint: u32,
++    fg: [u8; 4],
++    bg: [u8; 4],
++    underline: [u8; 4],
++    flags: u16,
++    reserved: u16,
++    width: u8,
++    extras: u8,
+ }
+ 
+ // Mirrors Placement in ghostty.c. Pixels never escape the locked frame read.
+@@ -51,88 +57,360 @@ struct Placement {
+     sh: u32,
+ }
+ 
+-type Raw = *mut c_void;
+ unsafe extern "C" {
+     fn ct_init() -> bool;
+-    fn ct_new(ctx: Raw, cols: u16, rows: u16) -> Raw;
++    fn ct_new(ctx: Raw, cols: u16, rows: u16, history: usize) -> Raw;
+     fn ct_free(g: Raw);
+-    fn ct_resize(g: Raw, cols: u16, rows: u16, width: u16, height: u16);
++    fn ct_resize(g: Raw, cols: u16, rows: u16, width: u16, height: u16) -> bool;
+     fn ct_write(g: Raw, bytes: *const u8, len: usize);
+-    fn ct_cursor(g: Raw) -> Cursor;
+-    fn ct_frame(g: Raw, offset: usize) -> bool;
++    fn ct_kitty_keyboard(g: Raw) -> bool;
++    fn ct_encode_key(g: Raw, input: *const KeyInput<'_>, buf: *mut u8, len: usize) -> usize;
++    fn ct_mode(g: Raw, number: u16) -> bool;
++    fn ct_alternate(g: Raw) -> bool;
++    fn ct_bar(g: Raw, history: *mut u64, offset: *mut u64);
++    fn ct_scroll(g: Raw, row: usize);
++    fn ct_clear_history(g: Raw);
++    fn ct_colors(g: Raw, colors: *const [u8; 3]);
++    fn ct_frame(g: Raw, x: *mut u16, y: *mut u16, style: *mut u32) -> bool;
+     fn ct_next(g: Raw, p: *mut Placement) -> bool;
++    fn ct_row(g: Raw, row: u32, cells: *mut GridCell, cols: usize, wrap: *mut bool) -> bool;
++    fn ct_uri(g: Raw, row: u32, col: u16, buf: *mut u8, len: usize) -> usize;
++    fn ct_graphemes(g: Raw, row: u32, col: u16, buf: *mut u32, len: usize) -> usize;
++    fn ct_cursor_color(g: Raw, color: *mut [u8; 3]) -> bool;
+ }
+ 
+-// Called synchronously by Ghostty. The boxed event proxy outlives the terminal.
++// All callbacks are synchronous. Rust owns the proxy until ct_free returns.
+ #[unsafe(no_mangle)]
+-unsafe extern "C" fn ct_reply(ctx: Raw, bytes: *const u8, len: usize) {
++unsafe extern "C" fn ct_event(ctx: Raw, kind: u32, bytes: *const u8, len: usize) {
+     let proxy = unsafe { &*ctx.cast::<EventProxy>() };
+-    let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+-    if let Ok(reply) = std::str::from_utf8(bytes) {
+-        proxy.send_event(Event::PtyWrite(reply.to_owned()));
+-    }
++    let bytes = if len == 0 {
++        &[]
++    } else {
++        unsafe { std::slice::from_raw_parts(bytes, len) }
++    };
++    let text = String::from_utf8_lossy(bytes);
++    proxy.send_event(match kind {
++        0 => Event::PtyWrite(text.into_owned()),
++        1 if text.is_empty() => Event::ResetTitle,
++        1 => Event::Title(text.into_owned()),
++        2 => Event::Bell,
++        3 => Event::ClipboardStore(text.into_owned()),
++        _ => return,
++    });
++}
++
++#[derive(Clone, Copy)]
++pub struct Cursor {
++    pub point: Point,
++    pub shape: CursorShape,
++    pub color: Option<Rgb>,
+ }
+ 
+-struct State {
++pub struct Screen {
+     raw: NonNull<c_void>,
+-    _events: Box<EventProxy>,
+-    seen_graphics: bool,
++    events: Box<EventProxy>,
++    cols: usize,
++    rows: usize,
+     cache: HashMap<(u32, u64), Handle>,
++    pressed: std::collections::HashSet<Physical>,
++    pub cursor: Cursor,
++    pub selection: Option<Selection>,
++    cells: Vec<Cell>,
++    first: i32,
+ }
+ 
+-// The terminal has no thread affinity. All accesses, including destruction,
+-// are exclusive and the renderer only receives owned handles.
+-unsafe impl Send for State {}
+-impl Drop for State {
++// No thread affinity. All accesses are serialized by the session mutex.
++unsafe impl Send for Screen {}
++impl Drop for Screen {
+     fn drop(&mut self) {
+         unsafe { ct_free(self.raw.as_ptr()) };
+     }
+ }
+ 
+-#[derive(Clone)]
+-pub struct Graphics(Arc<Mutex<State>>);
+-
+-impl Graphics {
+-    pub fn new(size: WindowSize, events: EventProxy) -> io::Result<Self> {
++impl Screen {
++    pub fn new(
++        size: WindowSize,
++        events: EventProxy,
++        history: usize,
++        colors: &Colors,
++    ) -> io::Result<Self> {
+         static INIT: OnceLock<bool> = OnceLock::new();
+         if !*INIT.get_or_init(|| unsafe { ct_init() }) {
+             return Err(io::Error::other("Ghostty PNG callback unavailable"));
+         }
+         let mut events = Box::new(events);
+         let raw = NonNull::new(unsafe {
+-            ct_new((&raw mut *events).cast(), size.num_cols, size.num_lines)
++            ct_new(
++                (&raw mut *events).cast(),
++                size.num_cols,
++                size.num_lines,
++                history,
++            )
+         })
+-        .ok_or_else(|| io::Error::other("cannot initialize Ghostty graphics"))?;
+-        let graphics = Self(Arc::new(Mutex::new(State {
++        .ok_or_else(|| io::Error::other("cannot initialize Ghostty"))?;
++        let mut screen = Self {
+             raw,
+-            _events: events,
+-            seen_graphics: false,
++            events,
++            pressed: Default::default(),
++            cols: 0,
++            rows: 0,
+             cache: HashMap::new(),
+-        })));
+-        graphics.resize(size);
+-        Ok(graphics)
++            cursor: Cursor {
++                point: Point::new(Line(0), Column(0)),
++                shape: CursorShape::Block,
++                color: None,
++            },
++            selection: None,
++            cells: vec![],
++            first: 0,
++        };
++        if !screen.resize(size) {
++            return Err(io::Error::other("cannot size Ghostty screen"));
++        }
++        screen.set_colors(colors);
++        Ok(screen)
+     }
+ 
+-    fn resize(&self, size: WindowSize) {
+-        let state = self.0.lock().unwrap();
+-        unsafe {
++    pub fn set_colors(&mut self, colors: &Colors) {
++        let palette: [[u8; 3]; 258] = std::array::from_fn(|i| {
++            let Rgb { r, g, b } = colors[i].unwrap_or_default();
++            [r, g, b]
++        });
++        unsafe { ct_colors(self.raw.as_ptr(), palette.as_ptr()) };
++    }
++
++    pub fn resize(&mut self, size: WindowSize) -> bool {
++        let cols = size.num_cols.max(1);
++        let rows = size.num_lines.max(1);
++        if !unsafe {
+             ct_resize(
+-                state.raw.as_ptr(),
+-                size.num_cols.max(1),
+-                size.num_lines.max(1),
++                self.raw.as_ptr(),
++                cols,
++                rows,
+                 size.cell_width.max(1),
+                 size.cell_height.max(1),
+-            );
++            )
++        } {
++            return false;
+         }
++        self.cols = cols.into();
++        self.rows = rows.into();
++        true
+     }
+ 
+-    pub fn frame(&self, size: Size, offset: usize, viewport: Rectangle) -> Frame {
+-        let mut state = self.0.lock().unwrap();
+-        let raw = state.raw.as_ptr();
+-        let mut frame = Frame::default();
+-        if !state.seen_graphics || !unsafe { ct_frame(raw, offset) } {
+-            return frame;
++    pub fn write(&mut self, bytes: &[u8]) {
++        let before = self
++            .selection
++            .as_ref()
++            .map(|_| (self.bar().0, self.alternate()));
++        unsafe { ct_write(self.raw.as_ptr(), bytes.as_ptr(), bytes.len()) };
++        if !self.pressed.is_empty() && !unsafe { ct_kitty_keyboard(self.raw.as_ptr()) } {
++            self.reset_keys();
++        }
++        if let Some((old, alt)) = before {
++            let history = self.bar().0;
++            if self.alternate() != alt || old > history {
++                self.selection = None;
++            } else if let Some(s) = &mut self.selection {
++                s.start.0.line.0 -= (history - old) as i32;
++                s.end.0.line.0 -= (history - old) as i32;
++            }
++        }
++    }
++
++    fn alternate(&self) -> bool {
++        unsafe { ct_alternate(self.raw.as_ptr()) }
++    }
++    pub fn reset_keys(&mut self) {
++        self.pressed.clear();
++    }
++
++    // None selects COSMIC's legacy path. An empty encoded sequence is a
++    // deliberate suppression, e.g. a release without event reporting.
++    pub fn encode_key(&mut self, stroke: Stroke<'_>) -> Option<Vec<u8>> {
++        let raw = self.raw.as_ptr();
++        if !unsafe { ct_kitty_keyboard(raw) } {
++            self.reset_keys();
++            return None;
++        }
++        if stroke.release && !self.pressed.remove(&stroke.physical) {
++            // The press belonged to a shortcut, another tab, or a previous mode.
++            return Some(Vec::new());
++        }
++        let input = stroke.input();
++        let mut bytes = vec![0; 64];
++        let mut len = unsafe { ct_encode_key(raw, &input, bytes.as_mut_ptr(), bytes.len()) };
++        if len > bytes.len() && len <= 65536 {
++            bytes.resize(len, 0);
++            len = unsafe { ct_encode_key(raw, &input, bytes.as_mut_ptr(), bytes.len()) };
+         }
++        if len > bytes.len() {
++            log::warn!("Ghostty could not encode a key event");
++            return None;
++        }
++        bytes.truncate(len);
++        if !stroke.release && !bytes.is_empty() {
++            self.pressed.insert(stroke.physical);
++        }
++        Some(bytes)
++    }
++
++    pub fn mode(&self) -> TermMode {
++        let mut mode = TermMode::empty();
++        for (code, flag) in [
++            (1, TermMode::APP_CURSOR),
++            (1000, TermMode::MOUSE_REPORT_CLICK),
++            (1002, TermMode::MOUSE_DRAG),
++            (1003, TermMode::MOUSE_MOTION),
++            (1004, TermMode::FOCUS_IN_OUT),
++            (1005, TermMode::UTF8_MOUSE),
++            (1006, TermMode::SGR_MOUSE),
++            (2004, TermMode::BRACKETED_PASTE),
++        ] {
++            if unsafe { ct_mode(self.raw.as_ptr(), code) } {
++                mode |= flag;
++            }
++        }
++        mode.set(TermMode::ALT_SCREEN, self.alternate());
++        mode
++    }
++    pub fn synchronized(&self) -> bool {
++        unsafe { ct_mode(self.raw.as_ptr(), 2026) }
++    }
++
++    pub fn bar(&self) -> (usize, usize) {
++        let (mut history, mut offset) = (0, 0);
++        unsafe { ct_bar(self.raw.as_ptr(), &mut history, &mut offset) };
++        (history as usize, offset as usize)
++    }
++
++    pub fn scroll_display(&mut self, scroll: TerminalScroll) {
++        let (history, offset) = self.bar();
++        let top = history.saturating_sub(offset);
++        let row = match scroll {
++            TerminalScroll::Top => 0,
++            TerminalScroll::Bottom => history,
++            TerminalScroll::Delta(n) => top.saturating_add_signed(-(n as isize)),
++            TerminalScroll::PageUp => top.saturating_sub(self.rows),
++            TerminalScroll::PageDown => top + self.rows,
++        }
++        .min(history);
++        if row != top {
++            unsafe { ct_scroll(self.raw.as_ptr(), row) };
++            self.events.send_event(Event::Wakeup);
++        }
++    }
++    pub fn clear_history(&mut self) {
++        self.selection = None;
++        unsafe { ct_clear_history(self.raw.as_ptr()) };
++        self.events.send_event(Event::Wakeup);
++    }
++
++    fn extra<T: Default + Copy>(mut read: impl FnMut(&mut [T]) -> usize) -> Vec<T> {
++        let mut buf = vec![T::default(); 32];
++        let mut len = read(&mut buf);
++        if len > buf.len() {
++            if len > 65536 {
++                return vec![];
++            }
++            buf.resize(len, T::default());
++            len = read(&mut buf);
++        }
++        buf.truncate(len);
++        buf
++    }
++
++    fn read_row(&self, row: u32, scratch: &mut [GridCell], cells: &mut Vec<Cell>) {
++        let mut wrap = false;
++        if !unsafe {
++            ct_row(
++                self.raw.as_ptr(),
++                row,
++                scratch.as_mut_ptr(),
++                scratch.len(),
++                &mut wrap,
++            )
++        } {
++            cells.resize(cells.len() + self.cols, Cell::default());
++            return;
++        }
++        for (x, c) in scratch.iter().enumerate() {
++            let mut cell = c.to_cell();
++            if c.extras & 1 != 0 {
++                for ch in Self::extra(|buf| unsafe {
++                    ct_graphemes(
++                        self.raw.as_ptr(),
++                        row,
++                        x as u16,
++                        buf.as_mut_ptr(),
++                        buf.len(),
++                    )
++                })
++                .into_iter()
++                .skip(1)
++                .filter_map(char::from_u32)
++                {
++                    cell.extra.get_or_insert_default().combining.push(ch);
++                }
++            }
++            if c.extras & 2 != 0
++                && let Ok(uri) = String::from_utf8(Self::extra(|buf| unsafe {
++                    ct_uri(
++                        self.raw.as_ptr(),
++                        row,
++                        x as u16,
++                        buf.as_mut_ptr(),
++                        buf.len(),
++                    )
++                }))
++                && !uri.is_empty()
++            {
++                cell.extra.get_or_insert_default().link = Some(uri.into());
++            }
++            cells.push(cell);
++        }
++        if wrap && let Some(last) = cells.last_mut() {
++            last.flags.insert(Flags::WRAPLINE);
++        }
++    }
++
++    pub fn refresh(&mut self, size: Size) -> Frame {
++        let (history, offset) = self.bar();
++        self.first = -(offset as i32);
++        let mut cells = std::mem::take(&mut self.cells);
++        cells.clear();
++        let mut scratch = vec![GridCell::default(); self.cols];
++        for i in 0..self.rows {
++            self.read_row((history - offset + i) as u32, &mut scratch, &mut cells);
++        }
++        self.cells = cells;
++        let (mut x, mut y, mut style) = (0, 0, 4);
++        let raw = self.raw.as_ptr();
++        let ok = unsafe { ct_frame(raw, &mut x, &mut y, &mut style) };
++        let mut color = [0; 3];
++        let override_color = unsafe { ct_cursor_color(raw, &mut color) };
++        let [r, g, b] = color;
++        self.cursor = Cursor {
++            color: override_color.then_some(Rgb { r, g, b }),
++            point: Point::new(Line(y.into()), Column(x.into())),
++            shape: match style {
++                0 => CursorShape::Beam,
++                1 => CursorShape::Block,
++                2 => CursorShape::Underline,
++                3 => CursorShape::HollowBlock,
++                _ => CursorShape::Hidden,
++            },
++        };
++        if !ok {
++            return Frame::default();
++        }
++        let viewport = Rectangle {
++            x: 0.,
++            y: 0.,
++            width: size.width as f32,
++            height: size.height as f32,
++        };
++        let mut frame = Frame::default();
+         let mut visible = HashMap::new();
+         let mut p = Placement::default();
+         while unsafe { ct_next(raw, &mut p) } {
+@@ -160,7 +438,7 @@ impl Graphics {
+             let key = (p.id, p.generation);
+             let Some(handle) = visible
+                 .get(&key)
+-                .or_else(|| state.cache.get(&key))
++                .or_else(|| self.cache.get(&key))
+                 .cloned()
+                 .or_else(|| unsafe { p.copy_image() })
+             else {
+@@ -169,7 +447,7 @@ impl Graphics {
+             visible.insert(key, handle.clone());
+             frame.0.push((p.layer, handle, bounds, clip));
+         }
+-        state.cache = visible;
++        self.cache = visible;
+         frame
+     }
+ }
+@@ -202,238 +480,618 @@ impl Placement {
+ #[derive(Default)]
+ pub struct Frame(Vec<(u32, Handle, Rectangle, Rectangle)>);
+ impl Frame {
+-    pub fn draw(&self, renderer: &mut cosmic::Renderer, layer: u32) {
++    #[cfg(test)]
++    pub fn is_empty(&self) -> bool {
++        self.0.is_empty()
++    }
++    pub fn draw(&self, renderer: &mut cosmic::Renderer, origin: cosmic::iced::Point, layer: u32) {
+         for (z, handle, bounds, clip) in &self.0 {
+             if *z == layer {
+-                renderer.with_layer(*clip, |r| {
+-                    r.draw_image(Image::new(handle.clone()), *bounds, *clip);
++                let shift = cosmic::iced::Vector::new(origin.x, origin.y);
++                renderer.with_layer(*clip + shift, |r| {
++                    r.draw_image(Image::new(handle.clone()), *bounds + shift, *clip + shift);
+                 });
+             }
+         }
+     }
+ }
+ 
+-// Alacritty ignores APC strings. Mirror only the cursor movement caused
+-// by Kitty commands, leaving all other escape handling to Alacritty.
++impl GridCell {
++    fn color([tag, r, g, b]: [u8; 4]) -> Option<Color> {
++        match tag {
++            1 => Some(Color::Indexed(r)),
++            2 => Some(Color::Spec(Rgb { r, g, b })),
++            _ => None,
++        }
++    }
++
++    fn to_cell(self) -> Cell {
++        let mut cell = Cell::default();
++        if self.codepoint != 0 && self.codepoint != 0x10eeee {
++            cell.c = char::from_u32(self.codepoint).unwrap_or(char::REPLACEMENT_CHARACTER);
++        }
++        if let Some(c) = Self::color(self.fg) {
++            cell.fg = c;
++        }
++        if let Some(c) = Self::color(self.bg) {
++            cell.bg = c;
++        }
++        if let Some(c) = Self::color(self.underline) {
++            cell.underline = Some(c);
++        }
++        cell.flags = match self.width {
++            1 => Flags::WIDE_CHAR,
++            2 => Flags::WIDE_CHAR_SPACER,
++            3 => Flags::LEADING_WIDE_CHAR_SPACER,
++            _ => Flags::empty(),
++        };
++        // GhosttyStyleFlags from ghostty/vt/style.h.
++        cell.flags |= Flags::from_bits_truncate(self.flags & 0x7f);
++        cell.flags |= match (self.flags >> 8) & 7 {
++            1 => Flags::UNDERLINE,
++            2 => Flags::DOUBLE_UNDERLINE,
++            3 => Flags::UNDERCURL,
++            4 => Flags::DOTTED_UNDERLINE,
++            5 => Flags::DASHED_UNDERLINE,
++            _ => Flags::empty(),
++        };
++        cell
++    }
++}
++
++pub type Match = RangeInclusive<Point>;
++pub struct Indexed<'a> {
++    pub point: Point,
++    pub cell: &'a Cell,
++}
++pub enum SelectionType {
++    Simple,
++    Semantic,
++    Lines,
++}
++pub struct Selection {
++    kind: SelectionType,
++    start: (Point, Side),
++    end: (Point, Side),
++}
++impl Selection {
++    pub fn new(kind: SelectionType, point: Point, side: Side) -> Self {
++        Self {
++            kind,
++            start: (point, side),
++            end: (point, side),
++        }
++    }
++    pub fn update(&mut self, point: Point, side: Side) {
++        self.end = (point, side);
++    }
++}
++
++fn append_text(text: &mut String, cell: &Cell) {
++    if !cell
++        .flags
++        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
++    {
++        text.push(cell.c);
++        if let Some(extra) = cell.zerowidth() {
++            text.extend(extra);
++        }
++    }
++}
++
+ #[derive(Default)]
+-struct Stream {
+-    prefix: u8,
+-    start: Option<Cursor>,
+-    pending: Vec<u8>,
++struct LogicalLine {
++    text: String,
++    positions: Vec<Point>,
+ }
++impl LogicalLine {
++    fn push(&mut self, line: i32, row: &[Cell]) {
++        for (x, cell) in row.iter().enumerate() {
++            append_text(&mut self.text, cell);
++            self.positions
++                .resize(self.text.len(), Point::new(Line(line), Column(x)));
++        }
++    }
+ 
+-impl Stream {
+-    fn feed(&mut self, state: &mut State, bytes: &[u8]) {
+-        let raw = state.raw.as_ptr();
+-        let mut start = 0;
+-        for (i, &byte) in bytes.iter().enumerate() {
+-            if self.prefix == 2 && byte == b'G' && self.start.is_none() {
+-                let part = &bytes[start..=i];
+-                unsafe { ct_write(raw, part.as_ptr(), part.len()) };
+-                self.start = Some(unsafe { ct_cursor(raw) });
+-                state.seen_graphics = true;
+-                self.pending.extend_from_slice(part);
+-                start = i + 1;
+-            } else if self.prefix == 1
+-                && byte == b'\\'
+-                && let Some(before) = self.start.take()
+-            {
+-                let part = &bytes[start..=i];
+-                unsafe { ct_write(raw, part.as_ptr(), part.len()) };
+-                self.pending.extend_from_slice(part);
+-                start = i + 1;
+-                let after = unsafe { ct_cursor(raw) };
+-                if after != before {
+-                    use std::io::Write;
+-                    let scroll = after.history.saturating_sub(before.history);
+-                    if scroll > 0 {
+-                        write!(self.pending, "\x1b[{scroll}S").unwrap();
++    fn matches<'a>(&'a self, re: &'a Regex, url: bool) -> impl Iterator<Item = Match> + 'a {
++        re.find_iter(&self.text).filter_map(move |m| {
++            let mut s = m.as_str();
++            if url {
++                s = s.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'']);
++                for (left, right) in [('(', ')'), ('[', ']'), ('{', '}')] {
++                    if s.ends_with(right) && s.matches(right).count() > s.matches(left).count() {
++                        s = &s[..s.len() - 1];
+                     }
+-                    write!(
+-                        self.pending,
+-                        "\x1b[{};{}H",
+-                        u32::from(after.y) + 1,
+-                        u32::from(after.x) + 1
+-                    )
+-                    .unwrap();
+                 }
+-            } else if matches!(byte, 0x18 | 0x1a) || (self.prefix == 1 && byte != b'\\') {
+-                self.start = None;
+             }
+-            self.prefix = match (self.prefix, byte) {
+-                (_, 0x1b) => 1,
+-                (1, b'_') => 2,
+-                _ => 0,
+-            };
++            if s.is_empty() {
++                return None;
++            }
++            Some(self.positions[m.start()]..=self.positions[m.start() + s.len() - 1])
++        })
++    }
++}
++
++impl Screen {
++    pub fn display_iter(&self) -> impl Iterator<Item = Indexed<'_>> {
++        self.cells.iter().enumerate().map(|(i, cell)| Indexed {
++            cell,
++            point: Point::new(
++                Line(self.first + (i / self.cols) as i32),
++                Column(i % self.cols),
++            ),
++        })
++    }
++
++    pub fn cell(&self, p: Point) -> Option<&Cell> {
++        if p.column.0 >= self.cols || p.line.0 < self.first {
++            return None;
+         }
+-        let tail = &bytes[start..];
+-        if !tail.is_empty() {
+-            unsafe { ct_write(raw, tail.as_ptr(), tail.len()) };
+-            self.pending.extend_from_slice(tail);
++        self.cells
++            .get((p.line.0 - self.first) as usize * self.cols + p.column.0)
++    }
++
++    pub fn urls(&self, re: &Regex) -> Vec<Match> {
++        let mut result = vec![];
++        let mut logical = LogicalLine::default();
++        for (i, row) in self.cells.chunks(self.cols).enumerate() {
++            logical.push(self.first + i as i32, row);
++            if !row.last().unwrap().flags.contains(Flags::WRAPLINE) || i + 1 == self.rows {
++                result.extend(logical.matches(re, true));
++                logical.text.clear();
++                logical.positions.clear();
++            }
+         }
++        result
+     }
+-}
+ 
+-pub struct GraphicsPty {
+-    inner: Pty,
+-    graphics: Graphics,
+-    stream: Stream,
+-}
++    fn row(&self, history: usize, line: i32) -> Vec<Cell> {
++        let mut row = Vec::with_capacity(self.cols);
++        let mut scratch = vec![GridCell::default(); self.cols];
++        self.read_row((history as i32 + line) as u32, &mut scratch, &mut row);
++        row
++    }
+ 
+-impl GraphicsPty {
+-    pub fn new(inner: Pty, graphics: Graphics) -> Self {
+-        Self {
+-            inner,
+-            graphics,
+-            stream: Stream::default(),
++    pub fn selected(&self) -> Option<Match> {
++        let s = self.selection.as_ref()?;
++        let (mut a, mut b) = (s.start, s.end);
++        if a.0 > b.0 || (a.0 == b.0 && a.1 == Side::Right) {
++            std::mem::swap(&mut a, &mut b);
++        }
++        let (mut start, mut end) = (a.0, b.0);
++        let history = self.bar().0;
++        if end.line.0 < -(history as i32) || start.line.0 >= self.rows as i32 {
++            return None;
+         }
++        start.line.0 = start.line.0.max(-(history as i32));
++        end.line.0 = end.line.0.min(self.rows as i32 - 1);
++        start.column.0 = start.column.0.min(self.cols - 1);
++        end.column.0 = end.column.0.min(self.cols - 1);
++        match s.kind {
++            SelectionType::Simple => {
++                if a == b {
++                    return None;
++                }
++                if a.1 == Side::Right {
++                    start.column.0 += 1;
++                    if start.column.0 == self.cols {
++                        start.column = Column(0);
++                        start.line.0 += 1;
++                    }
++                }
++                if b.1 == Side::Left {
++                    if end.column.0 == 0 {
++                        end.column = Column(self.cols);
++                        end.line.0 -= 1;
++                    }
++                    end.column.0 -= 1;
++                }
++            }
++            SelectionType::Lines => {
++                start.column = Column(0);
++                end.column = Column(self.cols - 1);
++                while start.line.0 > -(history as i32)
++                    && self.row(history, start.line.0 - 1)[self.cols - 1]
++                        .flags
++                        .contains(Flags::WRAPLINE)
++                {
++                    start.line.0 -= 1;
++                }
++                while end.line.0 + 1 < self.rows as i32
++                    && self.row(history, end.line.0)[self.cols - 1]
++                        .flags
++                        .contains(Flags::WRAPLINE)
++                {
++                    end.line.0 += 1;
++                }
++            }
++            SelectionType::Semantic => {
++                let word = |c: char| !c.is_whitespace() && !",│`|:\"' ()[]{}<>\t".contains(c);
++                let row = self.row(history, start.line.0);
++                if word(row[start.column.0].c) {
++                    while start.column.0 > 0 && word(row[start.column.0 - 1].c) {
++                        start.column.0 -= 1;
++                    }
++                }
++                let row = self.row(history, end.line.0);
++                if word(row[end.column.0].c) {
++                    while end.column.0 + 1 < self.cols && word(row[end.column.0 + 1].c) {
++                        end.column.0 += 1;
++                    }
++                }
++            }
++        }
++        (start <= end).then_some(start..=end)
+     }
+-}
+ 
+-impl Read for GraphicsPty {
+-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+-        if self.stream.pending.is_empty() {
+-            let count = self.inner.reader().read(buf)?;
+-            let mut state = self.graphics.0.lock().unwrap();
+-            if self.stream.prefix == 0
+-                && self.stream.start.is_none()
+-                && !buf[..count].contains(&0x1b)
+-            {
+-                // Keep ordinary text on the original read buffer.
+-                unsafe { ct_write(state.raw.as_ptr(), buf.as_ptr(), count) };
+-                return Ok(count);
++    pub fn bounds_to_string(&self, start: Point, end: Point) -> String {
++        let history = self.bar().0;
++        let mut out = String::new();
++        for line in start.line.0.max(-(history as i32))..=end.line.0.min(self.rows as i32 - 1) {
++            let row = self.row(history, line);
++            let first = if line == start.line.0 {
++                start.column.0.min(self.cols - 1)
++            } else {
++                0
++            };
++            let last = if line == end.line.0 {
++                end.column.0.min(self.cols - 1)
++            } else {
++                self.cols - 1
++            };
++            let first = first.saturating_sub(usize::from(
++                row[first].flags.contains(Flags::WIDE_CHAR_SPACER),
++            ));
++            if first > last {
++                continue;
++            }
++            let old = out.len();
++            for cell in &row[first..=last] {
++                append_text(&mut out, cell);
++            }
++            if !row[last].flags.contains(Flags::WRAPLINE) {
++                out.truncate(old + out[old..].trim_end_matches(' ').len());
++                if line < end.line.0 {
++                    out.push('\n');
++                }
+             }
+-            self.stream.feed(&mut state, &buf[..count]);
+         }
+-        let count = self.stream.pending.len().min(buf.len());
+-        buf[..count].copy_from_slice(&self.stream.pending[..count]);
+-        self.stream.pending.drain(..count);
+-        Ok(count)
++        out
+     }
+-}
+ 
+-impl OnResize for GraphicsPty {
+-    fn on_resize(&mut self, size: WindowSize) {
+-        self.graphics.resize(size);
+-        self.inner.on_resize(size);
++    pub fn selection_to_string(&self) -> Option<String> {
++        let range = self.selected()?;
++        let mut text = self.bounds_to_string(*range.start(), *range.end());
++        if matches!(self.selection.as_ref()?.kind, SelectionType::Lines) {
++            text.push('\n');
++        }
++        Some(text)
+     }
+-}
+ 
+-impl EventedPty for GraphicsPty {
+-    fn next_child_event(&mut self) -> Option<ChildEvent> {
+-        self.inner.next_child_event()
++    pub fn select_all(&mut self) {
++        let history = self.bar().0;
++        let mut last = self.rows as i32 - 1;
++        while last > 0 && self.row(history, last).iter().all(|c| c.c == ' ') {
++            last -= 1;
++        }
++        self.selection = Some(Selection {
++            kind: SelectionType::Lines,
++            start: (Point::new(Line(-(history as i32)), Column(0)), Side::Left),
++            end: (Point::new(Line(last), Column(self.cols - 1)), Side::Right),
++        });
+     }
+-}
+ 
+-impl EventedReadWrite for GraphicsPty {
+-    type Reader = Self;
+-    type Writer = <Pty as EventedReadWrite>::Writer;
+-    fn reader(&mut self) -> &mut Self {
+-        self
+-    }
+-    fn writer(&mut self) -> &mut Self::Writer {
+-        self.inner.writer()
+-    }
+-    unsafe fn register(
+-        &mut self,
+-        poll: &Arc<Poller>,
+-        event: polling::Event,
+-        mode: PollMode,
+-    ) -> io::Result<()> {
+-        unsafe { self.inner.register(poll, event, mode) }
+-    }
+-    fn reregister(
+-        &mut self,
+-        poll: &Arc<Poller>,
+-        event: polling::Event,
+-        mode: PollMode,
+-    ) -> io::Result<()> {
+-        self.inner.reregister(poll, event, mode)
+-    }
+-    fn deregister(&mut self, poll: &Arc<Poller>) -> io::Result<()> {
+-        self.inner.deregister(poll)
++    pub fn search(&mut self, re: &Regex, forward: bool) {
++        let origin = self.selected();
++        let (history, offset) = self.bar();
++        let mut logical = LogicalLine::default();
++        let mut scratch = vec![GridCell::default(); self.cols];
++        let mut row = Vec::with_capacity(self.cols);
++        let (mut wrap, mut found) = (None, None);
++        'rows: for i in 0..history + self.rows {
++            row.clear();
++            self.read_row(i as u32, &mut scratch, &mut row);
++            logical.push(i as i32 - history as i32, &row);
++            if row[self.cols - 1].flags.contains(Flags::WRAPLINE) && i + 1 < history + self.rows {
++                continue;
++            }
++            for hit in logical.matches(re, false) {
++                if forward {
++                    if origin.as_ref().is_none_or(|old| hit.start() > old.end()) {
++                        found = Some(hit);
++                        break 'rows;
++                    }
++                    wrap.get_or_insert(hit);
++                } else if origin.as_ref().is_none_or(|old| hit.end() < old.start()) {
++                    found = Some(hit);
++                } else {
++                    wrap = Some(hit);
++                }
++            }
++            logical.text.clear();
++            logical.positions.clear();
++        }
++        if let Some(hit) = found.or(wrap) {
++            let mut s = Selection::new(SelectionType::Simple, *hit.start(), Side::Left);
++            s.update(*hit.end(), Side::Right);
++            self.selection = Some(s);
++            let line = hit.start().line.0 + offset as i32;
++            if line < 0 || line >= self.rows as i32 {
++                self.scroll_display(TerminalScroll::Delta(self.rows as i32 / 2 - line));
++            }
++        }
+     }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use cosmic::iced::keyboard::{
++        Event as KeyEvent, Key, Location, Modifiers,
++        key::{Code, Named},
++    };
++    use std::sync::Arc;
+     use tokio::sync::mpsc;
+ 
++    fn press(code: Code, key: Key, modifiers: Modifiers, text: &str) -> KeyEvent {
++        KeyEvent::KeyPressed {
++            modified_key: key.clone(),
++            key,
++            physical_key: Physical::Code(code),
++            location: Location::Standard,
++            modifiers,
++            text: Some(text.into()),
++            repeat: false,
++        }
++    }
++
++    #[test]
++    fn kitty_keyboard_is_opt_in_per_tab() {
++        let (mut tab, _rx) = session();
++        let (mut other, _other_rx) = session();
++        let enter = press(
++            Code::Enter,
++            Key::Named(Named::Enter),
++            Modifiers::SHIFT,
++            "\r",
++        );
++        let shift_enter = Stroke::from_event(&enter).unwrap();
++        assert_eq!(tab.encode_key(shift_enter), None);
++        tab.write(b"\x1b[>1u");
++        assert_eq!(tab.encode_key(shift_enter).unwrap(), b"\x1b[13;2u");
++        assert_eq!(other.encode_key(shift_enter), None);
++        for (code, key, text, expected) in [
++            (Code::KeyI, "i", "\t", "\x1b[105;5u"),
++            (Code::KeyM, "m", "\r", "\x1b[109;5u"),
++        ] {
++            let event = press(code, Key::Character(key.into()), Modifiers::CTRL, text);
++            assert_eq!(
++                tab.encode_key(Stroke::from_event(&event).unwrap()).unwrap(),
++                expected.as_bytes()
++            );
++        }
++        let mut a = press(
++            Code::KeyA,
++            Key::Character("a".into()),
++            Modifiers::SHIFT,
++            "A",
++        );
++        if let KeyEvent::KeyPressed { modified_key, .. } = &mut a {
++            *modified_key = Key::Character("A".into());
++        }
++        let shifted = Stroke::from_event(&a).unwrap();
++        assert_eq!(tab.encode_key(shifted).unwrap(), b"A");
++        tab.write(b"\x1b[>31u");
++        assert_eq!(tab.encode_key(shifted).unwrap(), b"\x1b[97:65;2;65u");
++        tab.write(b"\x1b[<u");
++        assert_eq!(tab.encode_key(shifted).unwrap(), b"A");
++        tab.write(b"\x1b[<u");
++        assert_eq!(tab.encode_key(shift_enter), None);
++    }
++
++    #[test]
++    fn kitty_reports_repeats_and_only_matching_releases() {
++        let (mut tab, _rx) = session();
++        let key = Key::Character("a".into());
++        let mut event = press(Code::KeyA, key.clone(), Modifiers::empty(), "a");
++        let up = KeyEvent::KeyReleased {
++            modified_key: key.clone(),
++            key,
++            physical_key: Physical::Code(Code::KeyA),
++            location: Location::Standard,
++            modifiers: Modifiers::empty(),
++        };
++        let release = Stroke::from_event(&up).unwrap();
++        tab.write(b"\x1b[>11u");
++        assert!(tab.encode_key(release).unwrap().is_empty());
++        assert_eq!(
++            tab.encode_key(Stroke::from_event(&event).unwrap()).unwrap(),
++            b"\x1b[97u"
++        );
++        if let KeyEvent::KeyPressed { repeat, .. } = &mut event {
++            *repeat = true;
++        }
++        let repeated = Stroke::from_event(&event).unwrap();
++        assert_eq!(tab.encode_key(repeated).unwrap(), b"\x1b[97;1:2u");
++        assert_eq!(tab.encode_key(release).unwrap(), b"\x1b[97;1:3u");
++        tab.encode_key(repeated);
++        tab.reset_keys();
++        assert!(tab.encode_key(release).unwrap().is_empty());
++        tab.encode_key(repeated);
++        tab.write(b"\x1b[<u");
++        tab.write(b"\x1b[>11u");
++        assert!(tab.encode_key(release).unwrap().is_empty());
++    }
++
+     const SIZE: Size = Size {
+         width: 80,
+         height: 64,
+         cell_width: 8.,
+         cell_height: 16.,
+     };
+-    const VIEW: Rectangle = Rectangle {
+-        x: 0.,
+-        y: 0.,
+-        width: 80.,
+-        height: 64.,
+-    };
+ 
+-    fn session() -> (Graphics, mpsc::UnboundedReceiver<(u64, Event)>) {
++    fn session() -> (Screen, mpsc::UnboundedReceiver<(u64, Event)>) {
+         let (tx, rx) = mpsc::unbounded_channel();
+         (
+-            Graphics::new(SIZE.into(), EventProxy::new(1, tx, Arc::default())).unwrap(),
++            Screen::new(
++                SIZE.into(),
++                EventProxy::new(1, tx, Arc::default()),
++                1000,
++                &Colors::default(),
++            )
++            .unwrap(),
+             rx,
+         )
+     }
+ 
+     #[test]
+-    fn replies_to_split_queries_without_echoing_other_terminal_responses() {
+-        let (g, mut rx) = session();
+-        let mut stream = Stream::default();
+-        let input = b"hello\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+-        for byte in input {
+-            stream.feed(&mut g.0.lock().unwrap(), &[*byte]);
++    fn replies_to_split_queries_once() {
++        let (mut g, mut rx) = session();
++        for byte in b"hello\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[6n" {
++            g.write(&[*byte]);
+         }
+-        assert_eq!(stream.pending, input);
+-        assert!(matches!(rx.try_recv(), Ok((1, Event::PtyWrite(s))) if s == "\x1b_Gi=31;OK\x1b\\"));
+-        assert!(rx.try_recv().is_err());
++        let mut reply = String::new();
++        while let Ok((1, Event::PtyWrite(s))) = rx.try_recv() {
++            reply.push_str(&s);
++        }
++        assert_eq!(reply, "\x1b_Gi=31;OK\x1b\\\x1b[?62;22c\x1b[1;6R");
+     }
+ 
+     #[test]
+-    fn image_tracks_scrollback_and_survives_alternate_screen() {
+-        let (g, _rx) = session();
+-        let mut stream = Stream::default();
+-        let mut write = |bytes: &[u8]| stream.feed(&mut g.0.lock().unwrap(), bytes);
+-        let frame = |offset| g.frame(SIZE, offset, VIEW);
+-        write(b"\x1b[3;4H\x1b_Ga=T,f=24,i=3,s=1,v=1,c=2,r=1;/wAA\x1b\\");
+-        let initial = frame(0);
++    fn images_scroll_with_text_and_survive_alternate_screen() {
++        let (mut g, _rx) = session();
++        g.write(b"\x1b[3;1Habc\x1b_Ga=T,f=24,i=3,s=1,v=1,c=2,r=1;/wAA\x1b\\");
++        let initial = g.refresh(SIZE);
+         let (_, image, bounds, _) = &initial.0[0];
+         assert_eq!(
+             (bounds.x, bounds.y, bounds.width, bounds.height),
+             (24., 32., 16., 16.)
+         );
+         assert!(matches!(image, Handle::Rgba {pixels, ..} if pixels.as_ref() == [255,0,0,255]));
+-        write(b"\x1b[4;1H\n");
+-        assert_eq!(frame(0).0[0].2.y, 16.);
+-        assert_eq!(frame(1).0[0].2.y, 32.);
+-        assert_eq!(frame(0).0[0].1.id(), image.id());
+-        write(b"\x1b[?1049h");
+-        assert!(frame(0).0.is_empty());
+-        write(b"\x1b[?1049l");
+-        assert_eq!(frame(0).0.len(), 1);
+-        write(b"\x1b_Ga=d,d=I,i=3\x1b\\");
+-        assert!(frame(0).0.is_empty());
++        g.write(b"\x1b[4;1H\n");
++        assert_eq!(g.refresh(SIZE).0[0].2.y, 16.);
++        assert_eq!(g.cells[10].c, 'a');
++        g.scroll_display(TerminalScroll::Delta(1));
++        assert_eq!(g.refresh(SIZE).0[0].2.y, 32.);
++        assert_eq!(g.cells[20].c, 'a');
++        g.scroll_display(TerminalScroll::Bottom);
++        assert_eq!(g.refresh(SIZE).0[0].1.id(), image.id());
++        g.write(b"\x1b[?1049h");
++        assert!(g.refresh(SIZE).0.is_empty());
++        assert!(g.mode().contains(TermMode::ALT_SCREEN));
++        g.write(b"\x1b[?1049l");
++        assert_eq!(g.refresh(SIZE).0.len(), 1);
++        g.write(b"\x1b_Ga=d,d=I,i=3\x1b\\");
++        assert!(g.refresh(SIZE).0.is_empty());
++    }
++
++    #[test]
++    fn chunked_rgba_advances_cursor_once() {
++        let (mut g, _rx) = session();
++        g.write(b"\x1b_Ga=T,f=32,i=5,s=1,v=1,c=2,r=2,m=1;/wAA\x1b\\");
++        assert!(g.refresh(SIZE).0.is_empty());
++        assert_eq!(g.cursor.point, Point::default());
++        g.write(b"\x1b_Gm=0;/w==\x1b\\text");
++        assert_eq!(g.refresh(SIZE).0.len(), 1);
++        assert_eq!(g.cells[12].c, 't');
++        assert_eq!(g.cursor.point, Point::new(Line(1), Column(6)));
+     }
+ 
+     #[test]
+-    fn chunked_rgba_moves_text_cursor_only_after_final_chunk() {
+-        let (g, _rx) = session();
+-        let mut stream = Stream::default();
+-        let first = b"\x1b_Ga=T,f=32,i=5,s=1,v=1,c=2,r=2,m=1;/wAA\x1b\\";
+-        stream.feed(&mut g.0.lock().unwrap(), first);
+-        assert_eq!(stream.pending, first);
+-        assert!(g.frame(SIZE, 0, VIEW).0.is_empty());
+-        stream.feed(&mut g.0.lock().unwrap(), b"\x1b_Gm=0;/w==\x1b\\text");
+-        assert_eq!(g.frame(SIZE, 0, VIEW).0.len(), 1);
++    fn styled_unicode_and_hyperlinks() {
++        let (mut g, _) = session();
++        g.write("\x1b[1;3;4;38;2;12;23;34;44m好e\u{301}\x1b[0m\x1b]8;;https://example.org\x1b\\link\x1b]8;;\x1b\\".as_bytes());
++        g.refresh(SIZE);
++        let first = &g.cells[0];
++        assert_eq!(first.c, '好');
++        assert_eq!(
++            first.fg,
++            Color::Spec(Rgb {
++                r: 12,
++                g: 23,
++                b: 34
++            })
++        );
++        assert_eq!(first.bg, Color::Indexed(4));
+         assert!(
+-            stream.pending.ends_with(b"\x1b[2;3Htext"),
+-            "{:?}",
+-            stream.pending
++            first
++                .flags
++                .contains(Flags::WIDE_CHAR | Flags::BOLD | Flags::ITALIC | Flags::UNDERLINE)
+         );
++        assert!(g.cells[1].flags.contains(Flags::WIDE_CHAR_SPACER));
++        assert_eq!(g.cells[2].zerowidth(), Some(&['\u{301}'][..]));
++        assert_eq!(g.cells[3].hyperlink(), Some("https://example.org"));
++    }
++
++    #[test]
++    fn scrollback_search_selection_and_clear() {
++        let (mut g, _) = session();
++        g.write(b"abcdefghijkl\r\nline2\r\nline3\r\nline4\r\nline5");
++        assert_eq!(g.bar(), (2, 0));
++        g.search(&Regex::new("ijkl").unwrap(), true);
++        assert_eq!(g.selection_to_string().as_deref(), Some("ijkl"));
++        assert_eq!(g.bar().1, 2);
++        g.select_all();
++        assert_eq!(
++            g.selection_to_string().as_deref(),
++            Some("abcdefghijkl\nline2\nline3\nline4\nline5\n")
++        );
++        g.clear_history();
++        assert_eq!(g.bar(), (0, 0));
++    }
++
++    #[test]
++    fn reflow_and_selection_keep_wide_text_and_wrapped_links() {
++        let (mut g, _) = session();
++        g.write("猫 https://example.org/a".as_bytes());
++        let pattern = Regex::new(r"https://\S+").unwrap();
++        for width in [80, 160, 64] {
++            let size = Size { width, ..SIZE };
++            assert!(g.resize(size.into()));
++            g.refresh(size);
++            let links = g.urls(&pattern);
++            assert_eq!(links.len(), 1);
++            let url = &links[0];
++            assert_eq!(
++                g.bounds_to_string(*url.start(), *url.end()),
++                "https://example.org/a"
++            );
++            g.select_all();
++            assert_eq!(
++                g.selection_to_string().unwrap(),
++                "猫 https://example.org/a\n"
++            );
++        }
++    }
++
++    #[test]
++    fn word_and_reverse_selections() {
++        let (mut g, _) = session();
++        g.write(b"one two");
++        let p = |col| Point::new(Line(0), Column(col));
++        g.selection = Some(Selection::new(SelectionType::Semantic, p(5), Side::Left));
++        assert_eq!(g.selection_to_string().as_deref(), Some("two"));
++        let mut selection = Selection::new(SelectionType::Simple, p(6), Side::Right);
++        selection.update(p(2), Side::Right);
++        g.selection = Some(selection);
++        assert_eq!(g.selection_to_string().as_deref(), Some(" two"));
++    }
++
++    #[test]
++    fn terminal_modes_and_tab_titles() {
++        let (mut g, mut rx) = session();
++        g.write(b"\x1b]2;build logs\x07\x1b[?1h\x1b[?1004h\x1b[?1006h\x1b[?2004h\x1b[?25l");
++        assert!(matches!(rx.try_recv(),Ok((1,Event::Title(s))) if s=="build logs"));
++        assert!(g.mode().contains(
++            TermMode::APP_CURSOR
++                | TermMode::FOCUS_IN_OUT
++                | TermMode::SGR_MOUSE
++                | TermMode::BRACKETED_PASTE
++        ));
++        g.refresh(SIZE);
++        assert_eq!(g.cursor.shape, CursorShape::Hidden);
++        g.write(b"\x1b[?25h\x1b[5 q");
++        g.refresh(SIZE);
++        assert_eq!(g.cursor.shape, CursorShape::Beam);
+     }
+ }
+diff --git a/src/keyboard.rs b/src/keyboard.rs
+new file mode 100644
+index 0000000..fa63e75
+--- /dev/null
++++ b/src/keyboard.rs
+@@ -0,0 +1,318 @@
++//! Translate iced keyboard events for Ghostty's Kitty encoder.
++use cosmic::iced::keyboard::{
++    Event, Key, Modifiers,
++    key::{Code, Named, Physical},
++};
++
++#[derive(Clone, Copy)]
++pub struct Stroke<'a> {
++    pub physical: Physical,
++    pub key: &'a Key,
++    pub modifiers: Modifiers,
++    pub release: bool,
++    repeat: bool,
++    modified: &'a Key,
++    text: &'a str,
++}
++
++impl<'a> Stroke<'a> {
++    pub fn from_event(event: &'a Event) -> Option<Self> {
++        match event {
++            Event::KeyPressed {
++                key,
++                modified_key,
++                physical_key,
++                modifiers,
++                text,
++                repeat,
++                ..
++            } => Some(Self {
++                physical: *physical_key,
++                key,
++                modifiers: *modifiers,
++                release: false,
++                repeat: *repeat,
++                modified: modified_key,
++                text: text.as_deref().unwrap_or(""),
++            }),
++            Event::KeyReleased {
++                key,
++                modified_key,
++                physical_key,
++                modifiers,
++                ..
++            } => Some(Self {
++                physical: *physical_key,
++                key,
++                modifiers: *modifiers,
++                release: true,
++                repeat: false,
++                modified: modified_key,
++                text: "",
++            }),
++            Event::ModifiersChanged(_) => None,
++        }
++    }
++
++    pub fn input(self) -> KeyInput<'a> {
++        let mut mods = u16::from(self.modifiers.shift())
++            | (u16::from(self.modifiers.control()) << 1)
++            | (u16::from(self.modifiers.alt()) << 2)
++            | (u16::from(self.modifiers.logo()) << 3)
++            | (u16::from(self.modifiers.contains(Modifiers::CAPS_LOCK)) << 4);
++        // Some window systems update the modifier state after delivering the key.
++        let own = match self.key {
++            Key::Named(Named::Shift) => 1,
++            Key::Named(Named::Control) => 2,
++            Key::Named(Named::Alt) => 4,
++            Key::Named(Named::Super) => 8,
++            _ => 0,
++        };
++        if self.release {
++            mods &= !own;
++        } else {
++            mods |= own;
++        }
++        let unshifted = match self.key {
++            Key::Character(s) => s.chars().next().unwrap_or_default() as u32,
++            _ => 0,
++        };
++        // iced's text includes Ctrl transformations (e.g. Ctrl+I yields a tab).
++        // Ghostty needs the printable layout text, never the control byte.
++        let text = match self.modified {
++            Key::Character(s)
++                if self.release
++                    || self.text.is_empty()
++                    || self.text.chars().any(char::is_control) =>
++            {
++                s.as_str()
++            }
++            _ if self.text.chars().any(char::is_control) => "",
++            _ => self.text,
++        };
++        let consumed = if text.is_empty() {
++            0
++        } else if matches!(self.modified, Key::Character(_))
++            && self.modified != self.key
++            && !self.text.chars().any(char::is_control)
++            && !matches!((self.key, self.modified), (Key::Character(base), Key::Character(actual))
++                if base.eq_ignore_ascii_case(actual))
++            && self.modifiers.alt()
++            && self.modifiers.control()
++        {
++            // AltGr layouts can present the level switch as Ctrl+Alt.
++            mods & 7
++        } else {
++            mods & 1
++        };
++        KeyInput {
++            text: text.as_ptr(),
++            len: text.len(),
++            key: physical_code(self.physical, self.key),
++            action: if self.release {
++                0
++            } else if self.repeat {
++                2
++            } else {
++                1
++            },
++            unshifted,
++            mods,
++            consumed,
++            _borrow: std::marker::PhantomData,
++        }
++    }
++}
++
++// Matches KeyInput in ghostty.c. The lifetime keeps iced's text alive.
++#[repr(C)]
++pub struct KeyInput<'a> {
++    text: *const u8,
++    len: usize,
++    key: u32,
++    action: u32,
++    unshifted: u32,
++    mods: u16,
++    consumed: u16,
++    _borrow: std::marker::PhantomData<&'a str>,
++}
++
++// GhosttyKey values in the pinned ghostty/vt/key/event.h. The two
++// libraries use different discriminants even for identically named keys.
++fn physical_code(physical: Physical, logical: &Key) -> u32 {
++    let Physical::Code(code) = physical else {
++        return match logical {
++            Key::Named(Named::Enter) => 58,
++            Key::Named(Named::Tab) => 64,
++            Key::Named(Named::Escape) => 120,
++            Key::Named(Named::Backspace) => 53,
++            _ => 0,
++        };
++    };
++    match code {
++        Code::Backquote => 1,
++        Code::Backslash => 2,
++        Code::BracketLeft => 3,
++        Code::BracketRight => 4,
++        Code::Comma => 5,
++        Code::Digit0 => 6,
++        Code::Digit1 => 7,
++        Code::Digit2 => 8,
++        Code::Digit3 => 9,
++        Code::Digit4 => 10,
++        Code::Digit5 => 11,
++        Code::Digit6 => 12,
++        Code::Digit7 => 13,
++        Code::Digit8 => 14,
++        Code::Digit9 => 15,
++        Code::Equal => 16,
++        Code::IntlBackslash => 17,
++        Code::IntlRo => 18,
++        Code::IntlYen => 19,
++        Code::KeyA => 20,
++        Code::KeyB => 21,
++        Code::KeyC => 22,
++        Code::KeyD => 23,
++        Code::KeyE => 24,
++        Code::KeyF => 25,
++        Code::KeyG => 26,
++        Code::KeyH => 27,
++        Code::KeyI => 28,
++        Code::KeyJ => 29,
++        Code::KeyK => 30,
++        Code::KeyL => 31,
++        Code::KeyM => 32,
++        Code::KeyN => 33,
++        Code::KeyO => 34,
++        Code::KeyP => 35,
++        Code::KeyQ => 36,
++        Code::KeyR => 37,
++        Code::KeyS => 38,
++        Code::KeyT => 39,
++        Code::KeyU => 40,
++        Code::KeyV => 41,
++        Code::KeyW => 42,
++        Code::KeyX => 43,
++        Code::KeyY => 44,
++        Code::KeyZ => 45,
++        Code::Minus => 46,
++        Code::Period => 47,
++        Code::Quote => 48,
++        Code::Semicolon => 49,
++        Code::Slash => 50,
++        Code::AltLeft => 51,
++        Code::AltRight => 52,
++        Code::Backspace => 53,
++        Code::CapsLock => 54,
++        Code::ContextMenu => 55,
++        Code::ControlLeft => 56,
++        Code::ControlRight => 57,
++        Code::Enter => 58,
++        Code::SuperLeft => 59,
++        Code::SuperRight => 60,
++        Code::ShiftLeft => 61,
++        Code::ShiftRight => 62,
++        Code::Space => 63,
++        Code::Tab => 64,
++        Code::Convert => 65,
++        Code::KanaMode => 66,
++        Code::NonConvert => 67,
++        Code::Delete => 68,
++        Code::End => 69,
++        Code::Help => 70,
++        Code::Home => 71,
++        Code::Insert => 72,
++        Code::PageDown => 73,
++        Code::PageUp => 74,
++        Code::ArrowDown => 75,
++        Code::ArrowLeft => 76,
++        Code::ArrowRight => 77,
++        Code::ArrowUp => 78,
++        Code::NumLock => 79,
++        Code::Numpad0 => 80,
++        Code::Numpad1 => 81,
++        Code::Numpad2 => 82,
++        Code::Numpad3 => 83,
++        Code::Numpad4 => 84,
++        Code::Numpad5 => 85,
++        Code::Numpad6 => 86,
++        Code::Numpad7 => 87,
++        Code::Numpad8 => 88,
++        Code::Numpad9 => 89,
++        Code::NumpadAdd => 90,
++        Code::NumpadBackspace => 91,
++        Code::NumpadClear => 92,
++        Code::NumpadClearEntry => 93,
++        Code::NumpadComma => 94,
++        Code::NumpadDecimal => 95,
++        Code::NumpadDivide => 96,
++        Code::NumpadEnter => 97,
++        Code::NumpadEqual => 98,
++        Code::NumpadMemoryAdd => 99,
++        Code::NumpadMemoryClear => 100,
++        Code::NumpadMemoryRecall => 101,
++        Code::NumpadMemoryStore => 102,
++        Code::NumpadMemorySubtract => 103,
++        Code::NumpadMultiply => 104,
++        Code::NumpadParenLeft => 105,
++        Code::NumpadParenRight => 106,
++        Code::NumpadSubtract => 107,
++        Code::Escape => 120,
++        Code::F1 => 121,
++        Code::F2 => 122,
++        Code::F3 => 123,
++        Code::F4 => 124,
++        Code::F5 => 125,
++        Code::F6 => 126,
++        Code::F7 => 127,
++        Code::F8 => 128,
++        Code::F9 => 129,
++        Code::F10 => 130,
++        Code::F11 => 131,
++        Code::F12 => 132,
++        Code::F13 => 133,
++        Code::F14 => 134,
++        Code::F15 => 135,
++        Code::F16 => 136,
++        Code::F17 => 137,
++        Code::F18 => 138,
++        Code::F19 => 139,
++        Code::F20 => 140,
++        Code::F21 => 141,
++        Code::F22 => 142,
++        Code::F23 => 143,
++        Code::F24 => 144,
++        Code::F25 => 145,
++        Code::Fn => 146,
++        Code::FnLock => 147,
++        Code::PrintScreen => 148,
++        Code::ScrollLock => 149,
++        Code::Pause => 150,
++        Code::BrowserBack => 151,
++        Code::BrowserFavorites => 152,
++        Code::BrowserForward => 153,
++        Code::BrowserHome => 154,
++        Code::BrowserRefresh => 155,
++        Code::BrowserSearch => 156,
++        Code::BrowserStop => 157,
++        Code::Eject => 158,
++        Code::LaunchApp1 => 159,
++        Code::LaunchApp2 => 160,
++        Code::LaunchMail => 161,
++        Code::MediaPlayPause => 162,
++        Code::MediaSelect => 163,
++        Code::MediaStop => 164,
++        Code::MediaTrackNext => 165,
++        Code::MediaTrackPrevious => 166,
++        Code::Power => 167,
++        Code::Sleep => 168,
++        Code::AudioVolumeDown => 169,
++        Code::AudioVolumeMute => 170,
++        Code::AudioVolumeUp => 171,
++        Code::WakeUp => 172,
++        Code::Copy => 173,
++        Code::Cut => 174,
++        Code::Paste => 175,
++        _ => 0,
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index a1d9be1..48b077d 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,7 +1,7 @@
+ // Copyright 2023 System76 <info@system76.com>
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
+-use alacritty_terminal::{event::Event as TermEvent, term, term::color::Colors as TermColors, tty};
++use crate::{pty as tty, screen::Colors as TermColors, terminal::Event as TermEvent};
+ use cosmic::iced::clipboard::dnd::DndAction;
+ use cosmic::iced::core::keyboard::key::Named;
+ use cosmic::iced::keyboard::key::Physical;
+@@ -54,9 +54,11 @@ use config::{
+     ProfileId,
+ };
+ mod config;
+-#[cfg(feature = "ghostty-graphics")]
+ mod ghostty;
++mod keyboard;
+ mod mouse_reporter;
++mod pty;
++mod screen;
+ 
+ use icon_cache::IconCache;
+ mod icon_cache;
+@@ -193,18 +195,6 @@ fn main() -> Result<(), Box<dyn Error>> {
+         ..tty::Options::default()
+     });
+ 
+-    // Terminal config setup
+-    let term_config = term::Config {
+-        scrolling_history: 100_000,
+-        ..term::Config::default()
+-    };
+-    // Set up environmental variables for terminal
+-    tty::setup_env();
+-    // Override TERM for better compatibility
+-    unsafe {
+-        env::set_var("TERM", "xterm-256color");
+-    }
+-
+     // Set settings
+     let mut settings = Settings::default();
+     settings = settings.theme(config.app_theme.theme());
+@@ -216,7 +206,6 @@ fn main() -> Result<(), Box<dyn Error>> {
+         config,
+         shortcuts_config,
+         startup_options,
+-        term_config,
+     };
+ 
+     // Run the cosmic app
+@@ -244,7 +233,6 @@ pub struct Flags {
+     config: Config,
+     shortcuts_config: shortcuts::ShortcutsConfig,
+     startup_options: Option<tty::Options>,
+-    term_config: term::Config,
+ }
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+@@ -542,7 +530,6 @@ pub struct App {
+     pointer_tracker: tab_drag::PointerTracker,
+     term_event_tx_opt: Option<mpsc::UnboundedSender<(u64, TermEvent)>>,
+     startup_options: Option<tty::Options>,
+-    term_config: term::Config,
+     color_scheme_errors: Vec<String>,
+     color_scheme_expanded: Option<(ColorSchemeKind, Option<ColorSchemeId>)>,
+     color_scheme_renaming: Option<(ColorSchemeKind, ColorSchemeId, String)>,
+@@ -1730,7 +1717,6 @@ impl App {
+                                         }),
+                                     drain_on_exit: startup_options.drain_on_exit
+                                         || profile.drain_on_exit,
+-                                    ..startup_options
+                                 };
+                                 let tab_title_override = if profile.tab_title.is_empty() {
+                                     None
+@@ -1761,7 +1747,6 @@ impl App {
+                             match Terminal::new(
+                                 session,
+                                 term_event_tx.clone(),
+-                                self.term_config.clone(),
+                                 options,
+                                 &self.config,
+                                 *colors,
+@@ -2004,7 +1989,6 @@ impl Application for App {
+             drag_pointer: None,
+             pointer_tracker: Default::default(),
+             startup_options: flags.startup_options,
+-            term_config: flags.term_config,
+             term_event_tx_opt: None,
+             color_scheme_errors: Vec::new(),
+             color_scheme_expanded: None,
+@@ -2254,7 +2238,7 @@ impl Application for App {
+                     if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
+                         let terminal = terminal.lock().unwrap();
+                         let mut term = terminal.term.lock();
+-                        term.grid_mut().clear_history();
++                        term.clear_history();
+                     }
+                 }
+             }
+@@ -3248,44 +3232,7 @@ impl Application for App {
+                     TermEvent::Bell => {
+                         //TODO: audible or visible bell options?
+                     }
+-                    TermEvent::ClipboardLoad(kind, callback) => {
+-                        match kind {
+-                            term::ClipboardType::Clipboard => {
+-                                log::info!("clipboard load");
+-                                return clipboard::read().map(move |data_opt| {
+-                                    //TODO: what to do when data_opt is None?
+-                                    callback(&data_opt.unwrap_or_default());
+-                                    // We don't need to do anything else
+-                                    action::none()
+-                                });
+-                            }
+-                            term::ClipboardType::Selection => {
+-                                log::info!("TODO: load selection");
+-                            }
+-                        }
+-                    }
+-                    TermEvent::ClipboardStore(kind, data) => match kind {
+-                        term::ClipboardType::Clipboard => {
+-                            log::info!("clipboard store");
+-                            return clipboard::write(data);
+-                        }
+-                        term::ClipboardType::Selection => {
+-                            log::info!("TODO: store selection");
+-                        }
+-                    },
+-                    TermEvent::ColorRequest(index, f) => {
+-                        if let Some(tab_model) = self.pane_model.panes.get(pane)
+-                            && let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
+-                        {
+-                            let terminal = terminal.lock().unwrap();
+-                            let rgb = terminal.effective_color(index);
+-                            let text = f(rgb);
+-                            terminal.input_no_scroll(text.into_bytes());
+-                        }
+-                    }
+-                    TermEvent::CursorBlinkingChange => {
+-                        //TODO: should we blink the cursor?
+-                    }
++                    TermEvent::ClipboardStore(data) => return clipboard::write(data),
+                     TermEvent::Exit => {
+                         if self.pane_model.remove_tab(pane, entity) {
+                             return window::close(self.pane_model.id);
+@@ -3316,15 +3263,6 @@ impl Application for App {
+                         }
+                         return self.refresh_title(Some(pane));
+                     }
+-                    TermEvent::TextAreaSizeRequest(f) => {
+-                        if let Some(tab_model) = self.pane_model.panes.get(pane)
+-                            && let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
+-                        {
+-                            let terminal = terminal.lock().unwrap();
+-                            let text = f(terminal.size().into());
+-                            terminal.input_no_scroll(text.into_bytes());
+-                        }
+-                    }
+                     TermEvent::Title(title) => {
+                         if let Some(tab_model) = self.pane_model.panes.get_mut(pane) {
+                             let has_override =
+@@ -3340,7 +3278,7 @@ impl Application for App {
+                         }
+                         return self.refresh_title(Some(pane));
+                     }
+-                    TermEvent::MouseCursorDirty | TermEvent::Wakeup => {
++                    TermEvent::Wakeup => {
+                         if let Some(tab_model) = self.pane_model.panes.get(pane)
+                             && let Some(terminal) = tab_model.data::<TerminalHandle>(entity)
+                         {
+@@ -3348,9 +3286,6 @@ impl Application for App {
+                             terminal.needs_update = true;
+                         }
+                     }
+-                    TermEvent::ChildExit(_error_code) => {
+-                        //Ignore this for now
+-                    }
+                 }
+             }
+             Message::TermEventTx(term_event_tx) => {
+diff --git a/src/pty.rs b/src/pty.rs
+new file mode 100644
+index 0000000..86d9e45
+--- /dev/null
++++ b/src/pty.rs
+@@ -0,0 +1,281 @@
++//! Transport only. Bytes from the PTY go straight to libghostty-vt.
++use crate::terminal::Event;
++use crate::{ghostty::Screen, terminal::EventProxy};
++use parking_lot::FairMutex;
++use rustix::{
++    fs::{OFlags, fcntl_getfl, fcntl_setfl},
++    termios::{Winsize, tcsetwinsize},
++};
++use std::{
++    fs::File,
++    os::unix::process::CommandExt,
++    path::PathBuf,
++    process::{Child, Command},
++};
++
++#[derive(Clone, Debug)]
++pub struct Shell {
++    program: String,
++    args: Vec<String>,
++}
++impl Shell {
++    pub fn new(program: String, args: Vec<String>) -> Self {
++        Self { program, args }
++    }
++}
++
++#[derive(Clone, Default, Debug)]
++pub struct Options {
++    pub shell: Option<Shell>,
++    pub working_directory: Option<PathBuf>,
++    pub drain_on_exit: bool,
++}
++
++#[derive(Clone, Copy)]
++pub struct WindowSize {
++    pub num_cols: u16,
++    pub num_lines: u16,
++    pub cell_width: u16,
++    pub cell_height: u16,
++}
++impl WindowSize {
++    fn winsize(self) -> Winsize {
++        Winsize {
++            ws_row: self.num_lines,
++            ws_col: self.num_cols,
++            ws_xpixel: self.num_cols.saturating_mul(self.cell_width),
++            ws_ypixel: self.num_lines.saturating_mul(self.cell_height),
++        }
++    }
++}
++
++pub struct Pty {
++    master: File,
++    pub child: Child,
++}
++
++pub fn open(options: &Options, size: WindowSize) -> io::Result<Pty> {
++    let pair = rustix_openpty::openpty(None, Some(&size.winsize()))?;
++    let master = File::from(pair.controller);
++    fcntl_setfl(&master, fcntl_getfl(&master)? | OFlags::NONBLOCK)?;
++    let mut cmd = if let Some(shell) = &options.shell {
++        let mut cmd = Command::new(&shell.program);
++        cmd.args(&shell.args);
++        cmd
++    } else {
++        Command::new(
++            std::env::var_os("SHELL")
++                .filter(|s| !s.is_empty())
++                .unwrap_or_else(|| "/bin/sh".into()),
++        )
++    };
++    if let Some(path) = &options.working_directory {
++        cmd.current_dir(path);
++    }
++    cmd.env("TERM", "xterm-256color")
++        .env("COLORTERM", "truecolor")
++        .stdin(pair.user.try_clone()?)
++        .stdout(pair.user.try_clone()?)
++        .stderr(pair.user);
++    // Only async-signal-safe syscalls between fork and exec. Standard input
++    // already refers to the slave by the time pre_exec runs.
++    unsafe {
++        cmd.pre_exec(|| {
++            rustix::process::setsid()?;
++            rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
++            Ok(())
++        });
++    }
++    Ok(Pty {
++        master,
++        child: cmd.spawn()?,
++    })
++}
++
++use polling::{Events, PollMode, Poller};
++use std::{
++    borrow::Cow,
++    collections::VecDeque,
++    io::{self, Read, Write},
++    sync::{Arc, mpsc},
++    time::{Duration, Instant},
++};
++
++enum Request {
++    Write(Cow<'static, [u8]>),
++    Resize(WindowSize),
++    Shutdown,
++}
++
++pub struct Notifier {
++    tx: mpsc::Sender<Request>,
++    poll: Arc<Poller>,
++}
++impl Notifier {
++    fn send(&self, msg: Request) {
++        if self.tx.send(msg).is_ok() {
++            let _ = self.poll.notify();
++        }
++    }
++    pub fn notify(&self, bytes: impl Into<Cow<'static, [u8]>>) {
++        let data = bytes.into();
++        if !data.is_empty() {
++            self.send(Request::Write(data));
++        }
++    }
++    pub fn on_resize(&self, size: WindowSize) {
++        self.send(Request::Resize(size));
++    }
++}
++impl Drop for Notifier {
++    fn drop(&mut self) {
++        self.send(Request::Shutdown);
++    }
++}
++
++pub fn spawn(
++    pty: Pty,
++    screen: Arc<FairMutex<Screen>>,
++    events: EventProxy,
++    drain: bool,
++) -> io::Result<Notifier> {
++    let (tx, rx) = mpsc::channel();
++    let poll = Arc::new(Poller::new()?);
++    let notifier = Notifier {
++        tx,
++        poll: poll.clone(),
++    };
++    std::thread::Builder::new()
++        .name("Ghostty PTY".into())
++        .spawn(move || {
++            let mut pty = pty;
++            #[cfg(target_os = "linux")]
++            let pidfd = rustix::process::Pid::from_raw(pty.child.id() as i32).and_then(|pid| {
++                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
++            });
++            #[cfg(not(target_os = "linux"))]
++            let pidfd: Option<std::os::fd::OwnedFd> = None;
++            // Keep both descriptors alive through deregistration.
++            let watching = pidfd
++                .as_ref()
++                .is_some_and(|fd| unsafe { poll.add(fd, polling::Event::readable(1)).is_ok() });
++            if let Err(e) = run(&mut pty, &screen, &events, drain, &poll, rx, watching) {
++                log::error!("PTY failed: {e}");
++            }
++            let _ = poll.delete(&pty.master);
++            if let Some(fd) = pidfd {
++                let _ = poll.delete(fd);
++            }
++            drop(pty.master);
++            events.send_event(Event::Exit);
++            let _ = pty.child.wait();
++        })?;
++    Ok(notifier)
++}
++
++fn run(
++    pty: &mut Pty,
++    screen: &FairMutex<Screen>,
++    events: &EventProxy,
++    drain: bool,
++    poll: &Arc<Poller>,
++    rx: mpsc::Receiver<Request>,
++    watching: bool,
++) -> io::Result<()> {
++    let mut interest = polling::Event::readable(0);
++    // The owner deregisters before dropping the PTY on every exit path.
++    unsafe { poll.add_with_mode(&pty.master, interest, PollMode::Level)? };
++    let mut ready = Events::new();
++    let mut queue = VecDeque::new();
++    let mut written = 0;
++    let mut buffer = vec![0u8; 65536];
++    let mut deadline: Option<Instant> = None;
++    loop {
++        ready.clear();
++        let timeout = deadline.map(|t| t.saturating_duration_since(Instant::now()));
++        let timeout = if watching {
++            timeout
++        } else {
++            Some(
++                timeout
++                    .unwrap_or(Duration::MAX)
++                    .min(Duration::from_millis(250)),
++            )
++        };
++        match poll.wait(&mut ready, timeout) {
++            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++            result => {
++                result?;
++            }
++        }
++        for request in rx.try_iter() {
++            match request {
++                Request::Shutdown => return Ok(()),
++                Request::Resize(size) => tcsetwinsize(&pty.master, size.winsize())?,
++                Request::Write(data) => queue.push_back(data),
++            }
++        }
++        let exited = if watching {
++            ready.iter().any(|e| e.key == 1)
++        } else {
++            pty.child.try_wait()?.is_some()
++        };
++        if ready.iter().any(|e| e.key == 0 && e.readable) || (exited && drain) {
++            let mut total = 0;
++            loop {
++                match pty.master.read(&mut buffer) {
++                    Ok(0) => break,
++                    Ok(n) => {
++                        screen.lock().write(&buffer[..n]);
++                        total += n;
++                        if total >= buffer.len() && !(exited && drain) {
++                            break;
++                        }
++                    }
++                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++                    Err(e)
++                        if e.kind() == io::ErrorKind::WouldBlock
++                            || e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) =>
++                    {
++                        break;
++                    }
++                    Err(e) => return Err(e),
++                }
++            }
++            if total > 0 {
++                if screen.lock().synchronized() {
++                    deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(150));
++                } else {
++                    deadline = None;
++                    events.send_event(Event::Wakeup);
++                }
++            }
++        }
++        if deadline.is_some_and(|t| t <= Instant::now()) {
++            deadline = None;
++            events.send_event(Event::Wakeup);
++        }
++        if exited {
++            return Ok(());
++        }
++        while let Some(data) = queue.front() {
++            match pty.master.write(&data[written..]) {
++                Ok(0) => break,
++                Ok(n) => {
++                    written += n;
++                    if written == data.len() {
++                        queue.pop_front();
++                        written = 0;
++                    }
++                }
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
++                Err(e) => return Err(e),
++            }
++        }
++        if interest.writable == queue.is_empty() {
++            interest.writable = !queue.is_empty();
++            poll.modify_with_mode(&pty.master, interest, PollMode::Level)?;
++        }
++    }
++}
+diff --git a/src/screen.rs b/src/screen.rs
+new file mode 100644
+index 0000000..93ac5ff
+--- /dev/null
++++ b/src/screen.rs
+@@ -0,0 +1,138 @@
++//! Owned display data used by COSMIC. No parsing or history lives here.
++use bitflags::bitflags;
++use std::{
++    ops::{Index, IndexMut},
++    sync::Arc,
++};
++use vte::ansi::{Color, NamedColor, Rgb};
++
++#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
++pub struct Line(pub i32);
++#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
++pub struct Column(pub usize);
++#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
++pub struct Point<L = Line> {
++    pub line: L,
++    pub column: Column,
++}
++impl<L> Point<L> {
++    pub fn new(line: L, column: Column) -> Self {
++        Self { line, column }
++    }
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum Side {
++    Left,
++    Right,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub enum Scroll {
++    Delta(i32),
++    PageUp,
++    PageDown,
++    Top,
++    Bottom,
++}
++
++bitflags! {
++    #[derive(Debug,Clone,Copy,Default,PartialEq,Eq,Hash)]
++    pub struct Flags:u16 {
++        const BOLD=1;
++        const ITALIC=1<<1;
++        const DIM=1<<2;
++        const INVERSE=1<<4;
++        const HIDDEN=1<<5;
++        const STRIKEOUT=1<<6;
++        const WRAPLINE=1<<7;
++        const UNDERLINE=1<<8;
++        const DOUBLE_UNDERLINE=1<<9;
++        const UNDERCURL=1<<10;
++        const DOTTED_UNDERLINE=1<<11;
++        const DASHED_UNDERLINE=1<<12;
++        const WIDE_CHAR=1<<13;
++        const WIDE_CHAR_SPACER=1<<14;
++        const LEADING_WIDE_CHAR_SPACER=1<<15;
++    }
++    pub struct TermMode:u16 {
++        const APP_CURSOR=1;
++        const MOUSE_REPORT_CLICK=1<<1;
++        const MOUSE_DRAG=1<<2;
++        const MOUSE_MOTION=1<<3;
++        const MOUSE_MODE=Self::MOUSE_REPORT_CLICK.bits()|Self::MOUSE_DRAG.bits()|Self::MOUSE_MOTION.bits();
++        const FOCUS_IN_OUT=1<<4;
++        const UTF8_MOUSE=1<<5;
++        const SGR_MOUSE=1<<6;
++        const BRACKETED_PASTE=1<<7;
++        const ALT_SCREEN=1<<8;
++    }
++}
++
++pub const COLOR_COUNT: usize = 269;
++#[derive(Clone, Copy)]
++pub struct Colors([Option<Rgb>; COLOR_COUNT]);
++impl Default for Colors {
++    fn default() -> Self {
++        Self([None; COLOR_COUNT])
++    }
++}
++impl Index<usize> for Colors {
++    type Output = Option<Rgb>;
++    fn index(&self, i: usize) -> &Self::Output {
++        &self.0[i]
++    }
++}
++impl IndexMut<usize> for Colors {
++    fn index_mut(&mut self, i: usize) -> &mut Self::Output {
++        &mut self.0[i]
++    }
++}
++impl Index<NamedColor> for Colors {
++    type Output = Option<Rgb>;
++    fn index(&self, i: NamedColor) -> &Self::Output {
++        &self.0[i as usize]
++    }
++}
++impl IndexMut<NamedColor> for Colors {
++    fn index_mut(&mut self, i: NamedColor) -> &mut Self::Output {
++        &mut self.0[i as usize]
++    }
++}
++
++#[derive(Clone)]
++pub struct Cell {
++    pub c: char,
++    pub fg: Color,
++    pub bg: Color,
++    pub flags: Flags,
++    pub underline: Option<Color>,
++    pub extra: Option<Box<Extra>>,
++}
++
++#[derive(Default, Clone)]
++pub struct Extra {
++    pub combining: Vec<char>,
++    pub link: Option<Arc<str>>,
++}
++
++impl Cell {
++    pub fn zerowidth(&self) -> Option<&[char]> {
++        self.extra.as_ref().map(|e| e.combining.as_slice())
++    }
++    pub fn hyperlink(&self) -> Option<&str> {
++        self.extra.as_ref()?.link.as_deref()
++    }
++}
++impl Default for Cell {
++    fn default() -> Self {
++        Self {
++            c: ' ',
++            fg: Color::Named(NamedColor::Foreground),
++            bg: Color::Named(NamedColor::Background),
++            flags: Flags::empty(),
++            underline: None,
++            extra: None,
++        }
++    }
++}
+diff --git a/src/terminal.rs b/src/terminal.rs
+index 013a47b..b5c1f8f 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -1,20 +1,10 @@
+-use alacritty_terminal::{
+-    Term,
+-    event::{Event, EventListener, Notify, OnResize, WindowSize},
+-    event_loop::{EventLoop, Msg, Notifier},
+-    grid::Dimensions,
+-    index::{Boundary, Column, Direction, Line, Point, Side},
+-    selection::{Selection, SelectionType},
+-    sync::FairMutex,
+-    term::{
+-        Config, TermDamage, TermMode,
+-        cell::Flags,
+-        color::{self, Colors},
+-        search::RegexSearch,
+-        viewport_to_point,
+-    },
+-    tty::{self, Options},
+-    vte::ansi::{Color, CursorShape, NamedColor, Rgb},
++use crate::{
++    ghostty::{Frame, Match, Screen},
++    pty::Notifier,
++};
++use crate::{
++    pty::{self as tty, Options, WindowSize},
++    screen::{COLOR_COUNT, Colors, Column, Flags, Line, Point, TermMode},
+ };
+ use cosmic::{
+     iced::{advanced::graphics::text::font_system, mouse::ScrollDelta},
+@@ -24,6 +14,8 @@ use cosmic_text::{
+     Attrs, AttrsList, Buffer, BufferLine, CacheKeyFlags, Family, LineEnding, Shaping, Weight, Wrap,
+ };
+ use indexmap::IndexSet;
++use parking_lot::FairMutex;
++use regex::Regex as RegexSearch;
+ use std::{
+     borrow::Cow,
+     collections::HashMap,
+@@ -36,8 +28,20 @@ use std::{
+     time::Instant,
+ };
+ use tokio::sync::mpsc;
+-
+-pub use alacritty_terminal::grid::Scroll as TerminalScroll;
++use vte::ansi::{Color, CursorShape, NamedColor, Rgb};
++
++pub use crate::screen::Scroll as TerminalScroll;
++
++#[derive(Clone, Debug)]
++pub enum Event {
++    Wakeup,
++    Exit,
++    Bell,
++    Title(String),
++    ResetTitle,
++    PtyWrite(String),
++    ClipboardStore(String),
++}
+ 
+ use crate::{
+     config::{ColorSchemeKind, Config as AppConfig, ProfileId},
+@@ -49,12 +53,6 @@ use crate::{
+ /// Duplicated from alacritty
+ pub const MIN_CURSOR_CONTRAST: f64 = 1.5;
+ 
+-/// Maximum number of linewraps followed outside of the viewport during search highlighting.
+-/// Duplicated from you guessed it.
+-/// A regex expression can start or end outside the visible screen. Therefore, without this constant, some regular expressions would not match at the top and bottom.
+-pub const MAX_SEARCH_LINES: usize = 100;
+-
+-/// https://github.com/alacritty/alacritty/blob/4a7728bf7fac06a35f27f6c4f31e0d9214e5152b/alacritty/src/config/ui_config.rs#L36-L39
+ fn url_regex_search() -> RegexSearch {
+     let url_regex = "(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)\
+                          [^\u{0000}-\u{001F}\u{007F}-\u{009F}<>\"\\s{-}\\^⟨⟩`]+";
+@@ -69,16 +67,12 @@ pub struct Size {
+     pub cell_height: f32,
+ }
+ 
+-impl Dimensions for Size {
+-    fn total_lines(&self) -> usize {
+-        self.screen_lines()
+-    }
+-
+-    fn screen_lines(&self) -> usize {
++impl Size {
++    pub fn screen_lines(&self) -> usize {
+         ((self.height as f32) / self.cell_height).floor() as usize
+     }
+ 
+-    fn columns(&self) -> usize {
++    pub fn columns(&self) -> usize {
+         ((self.width as f32) / self.cell_width).floor() as usize
+     }
+ }
+@@ -105,28 +99,20 @@ impl EventProxy {
+     ) -> Self {
+         Self(session, tx, wakeup)
+     }
+-}
+ 
+-impl EventListener for EventProxy {
+-    fn send_event(&self, event: Event) {
+-        if matches!(&event, Event::Wakeup | Event::MouseCursorDirty)
+-            && self.2.swap(true, Ordering::AcqRel)
+-        {
++    pub fn send_event(&self, event: Event) {
++        if matches!(&event, Event::Wakeup) && self.2.swap(true, Ordering::AcqRel) {
+             return;
+         }
+-        // icat uses the end of the DA1 response as a barrier after querying
+-        // Kitty. Report ANSI color (22) so clients requiring parameters see it.
+-        #[cfg(feature = "ghostty-graphics")]
+-        let event = match event {
+-            Event::PtyWrite(s) if s == "\x1b[?6c" => Event::PtyWrite("\x1b[?6;22c".into()),
+-            other => other,
+-        };
+         //TODO: handle error
+         let _ = self.1.send((self.0, event));
+     }
+ }
+ 
+ fn as_bright(mut color: Color) -> Color {
++    if let Color::Indexed(i @ 0..=7) = color {
++        return Color::Indexed(i + 8);
++    }
+     if let Color::Named(named) = color {
+         color = Color::Named(named.to_bright());
+     }
+@@ -134,6 +120,14 @@ fn as_bright(mut color: Color) -> Color {
+ }
+ 
+ fn as_dim(mut color: Color) -> Color {
++    if let Color::Indexed(i @ 0..=7) = color {
++        use NamedColor::*;
++        return Color::Named(
++            [
++                DimBlack, DimRed, DimGreen, DimYellow, DimBlue, DimMagenta, DimCyan, DimWhite,
++            ][i as usize],
++        );
++    }
+     if let Color::Named(named) = color {
+         color = Color::Named(named.to_dim());
+     }
+@@ -349,17 +343,16 @@ impl Metadata {
+ }
+ 
+ pub struct Terminal {
+-    #[cfg(feature = "ghostty-graphics")]
+-    pub graphics: crate::ghostty::Graphics,
++    pub graphics: Frame,
+     pub context_menu: Option<MenuState>,
+     pub metadata_set: IndexSet<Metadata>,
+     pub needs_update: bool,
+     pub profile_id_opt: Option<ProfileId>,
+     pub tab_title_override: Option<String>,
+-    pub term: Arc<FairMutex<Term<EventProxy>>>,
++    pub term: Arc<FairMutex<Screen>>,
+     pub url_regex_search: RegexSearch,
+-    pub regex_matches: Vec<alacritty_terminal::term::search::Match>,
+-    pub active_regex_match: Option<alacritty_terminal::term::search::Match>,
++    pub regex_matches: Vec<Match>,
++    pub active_regex_match: Option<Match>,
+     pub active_hyperlink_id: Option<String>,
+     bold_font_weight: Weight,
+     buffer: Arc<Buffer>,
+@@ -384,7 +377,6 @@ impl Terminal {
+     pub fn new(
+         session: u64,
+         event_tx: mpsc::UnboundedSender<(u64, Event)>,
+-        config: Config,
+         options: Options,
+         app_config: &AppConfig,
+         colors: Colors,
+@@ -437,32 +429,17 @@ impl Terminal {
+         };
+         let wakeup_pending = Arc::new(AtomicBool::new(false));
+         let event_proxy = EventProxy::new(session, event_tx, wakeup_pending.clone());
+-        let term = Arc::new(FairMutex::new(Term::new(
+-            config,
+-            &size,
++        let term = Arc::new(FairMutex::new(Screen::new(
++            size.into(),
+             event_proxy.clone(),
+-        )));
+-
+-        let window_id = 0;
+-        let pty = tty::new(&options, size.into(), window_id)?;
+-        #[cfg(not(windows))]
+-        let shell_pid = Some(pty.child().id());
+-        #[cfg(windows)]
+-        let shell_pid = pty.child_watcher().pid().map(|pid| pid.get());
+-
+-        #[cfg(feature = "ghostty-graphics")]
+-        let graphics = crate::ghostty::Graphics::new(size.into(), event_proxy.clone())?;
+-        #[cfg(feature = "ghostty-graphics")]
+-        let pty = crate::ghostty::GraphicsPty::new(pty, graphics.clone());
+-
+-        let pty_event_loop =
+-            EventLoop::new(term.clone(), event_proxy, pty, options.drain_on_exit, false)?;
+-        let notifier = Notifier(pty_event_loop.channel());
+-        let _pty_join_handle = pty_event_loop.spawn();
+-
++            100_000,
++            &colors,
++        )?));
++        let pty = tty::open(&options, size.into())?;
++        let shell_pid = Some(pty.child.id());
++        let notifier = crate::pty::spawn(pty, term.clone(), event_proxy, options.drain_on_exit)?;
+         Ok(Self {
+-            #[cfg(feature = "ghostty-graphics")]
+-            graphics,
++            graphics: Frame::default(),
+             active_regex_match: None,
+             active_hyperlink_id: None,
+             url_regex_search: url_regex_search(),
+@@ -509,19 +486,6 @@ impl Terminal {
+         &self.colors
+     }
+ 
+-    pub fn effective_color(&self, index: usize) -> Rgb {
+-        if index == NamedColor::Background as usize {
+-            self.colors[index].unwrap_or_else(|| {
+-                // Allow using an unset background
+-                let [r, g, b, _] =
+-                    cosmic_text::Color(WINDOW_BG_COLOR.load(Ordering::SeqCst)).as_rgba();
+-                Rgb { r, g, b }
+-            })
+-        } else {
+-            self.colors[index].unwrap_or_default()
+-        }
+-    }
+-
+     pub fn default_attrs(&self) -> &Attrs<'static> {
+         &self.default_attrs
+     }
+@@ -543,6 +507,9 @@ impl Terminal {
+         self.is_focused = is_focused;
+ 
+         if focus_changed {
++            if !is_focused {
++                self.term.lock().reset_keys();
++            }
+             let report_focus = self.term.lock().mode().contains(TermMode::FOCUS_IN_OUT);
+             if report_focus {
+                 const FOCUS_IN: &[u8] = b"\x1b[I";
+@@ -614,14 +581,17 @@ impl Terminal {
+             let instant = Instant::now();
+ 
+             // Clamp dimensions to ensure at least 1 row and 1 column,
+-            // preventing index-out-of-bounds panics in alacritty_terminal.
++            // Ghostty requires nonzero dimensions.
+             let min_width = self.size.cell_width.ceil() as u32;
+             let min_height = self.size.cell_height.ceil() as u32;
+             self.size.width = width.max(min_width);
+             self.size.height = height.max(min_height);
+ 
+-            self.notifier.on_resize(self.size.into());
+-            self.term.lock().resize(self.size);
++            if self.term.lock().resize(self.size.into()) {
++                self.notifier.on_resize(self.size.into());
++            } else {
++                log::warn!("Ghostty could not resize the terminal");
++            }
+ 
+             self.with_buffer_mut(|buffer| {
+                 buffer.set_size(Some(width as f32), Some(height as f32));
+@@ -639,130 +609,40 @@ impl Terminal {
+ 
+     pub fn scroll_to(&self, ratio: f32) {
+         let mut term = self.term.lock();
+-        let grid = term.grid();
+-        let total = grid.history_size() + grid.screen_lines();
+-        let old_display_offset = grid.display_offset() as i32;
+-        let new_display_offset =
+-            ((total as f32) * (1.0 - ratio)) as i32 - grid.screen_lines() as i32;
+-        term.scroll_display(TerminalScroll::Delta(
+-            new_display_offset - old_display_offset,
+-        ));
++        let (history, offset) = term.bar();
++        let rows = self.size.screen_lines();
++        let target = (((history + rows) as f32 * (1. - ratio)) as usize).saturating_sub(rows);
++        term.scroll_display(TerminalScroll::Delta(target as i32 - offset as i32));
+     }
+ 
+     pub fn scrollbar(&self) -> Option<(f32, f32)> {
+-        let term = self.term.lock();
+-        let grid = term.grid();
+-        if grid.history_size() > 0 {
+-            let total = grid.history_size() + grid.screen_lines();
+-            let start = total - grid.display_offset() - grid.screen_lines();
+-            let end = total - grid.display_offset();
+-            Some((
+-                (start as f32) / (total as f32),
+-                (end as f32) / (total as f32),
+-            ))
+-        } else {
+-            None
+-        }
++        let (history, offset) = self.term.lock().bar();
++        let rows = self.size.screen_lines();
++        let total = (history + rows) as f32;
++        let start = history - offset;
++        (history > 0).then(|| (start as f32 / total, (start + rows) as f32 / total))
+     }
+ 
+     pub fn search(&mut self, value: &str, forwards: bool) {
+-        //TODO: set max lines, run in thread?
+-        {
+-            let mut term = self.term.lock();
+-
+-            if self.search_value != value {
+-                match RegexSearch::new(value) {
+-                    Ok(search_regex) => {
+-                        self.search_regex_opt = Some(search_regex);
+-                        self.search_value = value.to_string();
+-                        term.selection = None;
+-                    }
+-                    Err(err) => {
+-                        log::warn!("failed to parse regex {:?}: {}", value, err);
+-                        return;
+-                    }
+-                }
+-            }
+-
+-            let Some(search_regex) = &mut self.search_regex_opt else {
++        if self.search_value != value {
++            let Ok(re) = regex::RegexBuilder::new(value)
++                .case_insensitive(!value.chars().any(char::is_uppercase))
++                .build()
++            else {
+                 return;
+             };
+-
+-            // Determine search origin
+-            let grid = term.grid();
+-            let search_origin = match term
+-                .selection
+-                .as_ref()
+-                .and_then(|selection| selection.to_range(&term))
+-            {
+-                Some(range) => {
+-                    //TODO: determine correct search_origin, along with side below
+-                    if forwards {
+-                        range.end.add(grid, Boundary::Grid, 1)
+-                    } else {
+-                        range.start.sub(grid, Boundary::Grid, 1)
+-                    }
+-                }
+-                None => {
+-                    if forwards {
+-                        Point::new(Line(-(grid.history_size() as i32)), Column(0))
+-                    } else {
+-                        Point::new(
+-                            Line(grid.screen_lines() as i32 - 1),
+-                            Column(grid.columns() - 1),
+-                        )
+-                    }
+-                }
+-            };
+-
+-            // Find next search match
+-            if let Some(search_match) = term.search_next(
+-                search_regex,
+-                search_origin,
+-                if forwards {
+-                    Direction::Right
+-                } else {
+-                    Direction::Left
+-                },
+-                //TODO: determine correct side, along with search_origin above
+-                if forwards { Side::Left } else { Side::Right },
+-                None,
+-            ) {
+-                // Scroll to match
+-                if forwards {
+-                    term.scroll_to_point(*search_match.end());
+-                } else {
+-                    term.scroll_to_point(*search_match.start());
+-                }
+-
+-                // Set selection to match
+-                let mut selection =
+-                    Selection::new(SelectionType::Simple, *search_match.start(), Side::Left);
+-                selection.update(*search_match.end(), Side::Right);
+-                term.selection = Some(selection);
+-            }
++            self.search_value = value.to_owned();
++            self.search_regex_opt = Some(re);
++            self.term.lock().selection = None;
++        }
++        if let Some(re) = &self.search_regex_opt {
++            self.term.lock().search(re, forwards);
+         }
+-
+         self.update();
+     }
+ 
+     pub fn select_all(&mut self) {
+-        {
+-            let mut term = self.term.lock();
+-            let grid = term.grid();
+-            let start = Point::new(Line(-(grid.history_size() as i32)), Column(0));
+-            let mut end_line = grid.bottommost_line();
+-            while end_line.0 > 0 {
+-                if !grid[end_line].is_clear() {
+-                    break;
+-                }
+-                end_line.0 -= 1;
+-            }
+-            let end = Point::new(end_line, Column(grid.columns() - 1));
+-            let mut selection = Selection::new(SelectionType::Lines, start, Side::Left);
+-            selection.update(end, Side::Right);
+-            term.selection = Some(selection);
+-        }
++        self.term.lock().select_all();
+         self.update();
+     }
+ 
+@@ -816,13 +696,14 @@ impl Terminal {
+             themes.get(&config.syntax_theme(color_scheme_kind, self.profile_id_opt))
+         {
+             let mut changed = false;
+-            for i in 0..color::COUNT {
++            for i in 0..COLOR_COUNT {
+                 if self.colors[i] != colors[i] {
+                     self.colors[i] = colors[i];
+                     changed = true;
+                 }
+             }
+             if changed {
++                self.term.lock().set_colors(&self.colors);
+                 update = true;
+             }
+         }
+@@ -914,25 +795,10 @@ impl Terminal {
+             let mut attrs_list = AttrsList::new(&self.default_attrs);
+             {
+                 let mut term = self.term.lock();
+-                //TODO: use damage?
+-                match term.damage() {
+-                    TermDamage::Full => {}
+-                    TermDamage::Partial(_damage_lines) => {}
+-                }
+-                term.reset_damage();
+-
+-                self.regex_matches.clear();
+-                {
+-                    let mut regex_matches: Vec<_> =
+-                        visible_regex_match_iter(&term, &mut self.url_regex_search).collect();
+-                    self.regex_matches
+-                        .extend(regex_matches.drain(..).flat_map(|rm| -> Vec<_> {
+-                            HintPostProcessor::new(&term, &mut self.url_regex_search, rm).collect()
+-                        }));
+-                }
+-
+-                let grid = term.grid();
+-                for indexed in grid.display_iter() {
++                self.graphics = term.refresh(self.size);
++                self.regex_matches = term.urls(&self.url_regex_search);
++                let selection = term.selected();
++                for indexed in term.display_iter() {
+                     if indexed.point.line != last_point.unwrap_or(indexed.point).line {
+                         while line_i >= buffer.lines.len() {
+                             buffer.lines.push(BufferLine::new(
+@@ -966,7 +832,6 @@ impl Terminal {
+                     }
+ 
+                     let start = text.len();
+-                    // Tab skip/stop is handled by alacritty_terminal
+                     text.push(match indexed.cell.c {
+                         '\t' => ' ',
+                         c => c,
+@@ -1005,18 +870,15 @@ impl Terminal {
+                     }
+ 
+                     // Change color if cursor
+-                    if indexed.point == grid.cursor.point
+-                        && term.renderable_content().cursor.shape == CursorShape::Block
++                    if indexed.point == term.cursor.point
++                        && term.cursor.shape == CursorShape::Block
+                         && self.is_focused
+                     {
+                         //Use specific cursor color if requested
+-                        if term.colors()[NamedColor::Cursor].is_some() {
+-                            fg = bg;
+-                            bg = convert_color(term.colors(), Color::Named(NamedColor::Cursor));
+-                        } else if self.colors[NamedColor::Cursor].is_some() {
+-                            //Use specific theme cursor color if exists
++                        if let Some(cursor) = term.cursor.color.or(self.colors[NamedColor::Cursor])
++                        {
+                             fg = bg;
+-                            bg = convert_color(&self.colors, Color::Named(NamedColor::Cursor));
++                            bg = convert_color(&self.colors, Color::Spec(cursor));
+                         } else {
+                             mem::swap(&mut fg, &mut bg);
+                         }
+@@ -1038,11 +900,10 @@ impl Terminal {
+                     }
+ 
+                     // Change color if selected
+-                    if let Some(selection) = &term.selection
+-                        && let Some(range) = selection.to_range(&term)
+-                        && range.contains(indexed.point)
++                    if selection
++                        .as_ref()
++                        .is_some_and(|range| range.contains(&indexed.point))
+                     {
+-                        //TODO: better handling of selection
+                         mem::swap(&mut fg, &mut bg);
+                     }
+ 
+@@ -1051,7 +912,7 @@ impl Terminal {
+ 
+                     let underline_color = indexed
+                         .cell
+-                        .underline_color()
++                        .underline
+                         .map(|c| convert_color(&self.colors, c))
+                         .unwrap_or(fg);
+ 
+@@ -1066,19 +927,20 @@ impl Terminal {
+                         let mut matches_active = indexed
+                             .cell
+                             .hyperlink()
+-                            .is_some_and(|link| link.id() == active_id);
++                            .is_some_and(|link| link == active_id);
+                         if !matches_active
+                             && indexed.cell.flags.intersects(
+                                 Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+                             )
+                             && indexed.point.column.0 > 0
+                         {
+-                            matches_active = grid[Point::new(
+-                                indexed.point.line,
+-                                Column(indexed.point.column.0 - 1),
+-                            )]
+-                            .hyperlink()
+-                            .is_some_and(|link| link.id() == active_id);
++                            matches_active = term
++                                .cell(Point::new(
++                                    indexed.point.line,
++                                    Column(indexed.point.column.0 - 1),
++                                ))
++                                .and_then(|cell| cell.hyperlink())
++                                .is_some_and(|link| link == active_id);
+                         }
+                         if matches_active {
+                             flags |= Flags::UNDERLINE;
+@@ -1146,7 +1008,7 @@ impl Terminal {
+ 
+     pub fn viewport_to_point(&self, point: Point<usize>) -> Point {
+         let term = self.term.lock();
+-        viewport_to_point(term.grid().display_offset(), point)
++        Point::new(Line(point.line as i32 - term.bar().1 as i32), point.column)
+     }
+ 
+     pub fn report_mouse(
+@@ -1226,185 +1088,6 @@ impl Terminal {
+         }
+     }
+ }
+-/// Iterate over all visible regex matches.
+-/// This includes the screen +- 100 lines (MAX_SEARCH_LINES).
+-/// display/hint.rs
+-pub fn visible_regex_match_iter<'a, T>(
+-    term: &'a Term<T>,
+-    regex: &'a mut RegexSearch,
+-) -> impl Iterator<Item = alacritty_terminal::term::search::Match> + 'a {
+-    let viewport_start = Line(-(term.grid().display_offset() as i32));
+-    let viewport_end = viewport_start + term.bottommost_line();
+-    let mut start = term.line_search_left(Point::new(viewport_start, Column(0)));
+-    let mut end = term.line_search_right(Point::new(viewport_end, Column(0)));
+-    start.line = start.line.max(viewport_start - MAX_SEARCH_LINES);
+-    end.line = end.line.min(viewport_end + MAX_SEARCH_LINES);
+-
+-    alacritty_terminal::term::search::RegexIter::new(start, end, Direction::Right, term, regex)
+-        .skip_while(move |rm| rm.end().line < viewport_start)
+-        .take_while(move |rm| rm.start().line <= viewport_end)
+-}
+-/** Copy of <https://github.com/alacritty/alacritty/blob/4a7728bf7fac06a35f27f6c4f31e0d9214e5152b/alacritty/src/display/hint.rs#L433C1-L572C1> */
+-/// Iterator over all post-processed matches inside an existing hint match.
+-struct HintPostProcessor<'a, T> {
+-    /// Regex search DFAs.
+-    regex: &'a mut RegexSearch,
+-
+-    /// Terminal reference.
+-    term: &'a Term<T>,
+-
+-    /// Next hint match in the iterator.
+-    next_match: Option<alacritty_terminal::term::search::Match>,
+-
+-    /// Start point for the next search.
+-    start: Point,
+-
+-    /// End point for the hint match iterator.
+-    end: Point,
+-}
+-
+-impl<'a, T> HintPostProcessor<'a, T> {
+-    /// Create a new iterator for an unprocessed match.
+-    fn new(
+-        term: &'a Term<T>,
+-        regex: &'a mut RegexSearch,
+-        regex_match: alacritty_terminal::term::search::Match,
+-    ) -> Self {
+-        let mut post_processor = Self {
+-            next_match: None,
+-            start: *regex_match.start(),
+-            end: *regex_match.end(),
+-            term,
+-            regex,
+-        };
+-
+-        // Post-process the first hint match.
+-        post_processor.next_processed_match(regex_match);
+-
+-        post_processor
+-    }
+-
+-    /// Apply some hint post processing heuristics.
+-    ///
+-    /// This will check the end of the hint and make it shorter if certain characters are determined
+-    /// to be unlikely to be intentionally part of the hint.
+-    ///
+-    /// This is most useful for identifying URLs appropriately.
+-    fn hint_post_processing(
+-        &self,
+-        regex_match: &alacritty_terminal::term::search::Match,
+-    ) -> Option<alacritty_terminal::term::search::Match> {
+-        let mut iter = self.term.grid().iter_from(*regex_match.start());
+-
+-        let mut c = iter.cell().c;
+-
+-        // Truncate uneven number of brackets.
+-        let end = *regex_match.end();
+-        let mut open_parents = 0;
+-        let mut open_brackets = 0;
+-        loop {
+-            match c {
+-                '(' => open_parents += 1,
+-                '[' => open_brackets += 1,
+-                ')' => {
+-                    if open_parents == 0 {
+-                        alacritty_terminal::grid::BidirectionalIterator::prev(&mut iter);
+-                        break;
+-                    } else {
+-                        open_parents -= 1;
+-                    }
+-                }
+-                ']' => {
+-                    if open_brackets == 0 {
+-                        alacritty_terminal::grid::BidirectionalIterator::prev(&mut iter);
+-                        break;
+-                    } else {
+-                        open_brackets -= 1;
+-                    }
+-                }
+-                _ => (),
+-            }
+-
+-            if iter.point() == end {
+-                break;
+-            }
+-
+-            match iter.next() {
+-                Some(indexed) => c = indexed.cell.c,
+-                None => break,
+-            }
+-        }
+-
+-        // Truncate trailing characters which are likely to be delimiters.
+-        let start = *regex_match.start();
+-        while iter.point() != start {
+-            if !matches!(c, '.' | ',' | ':' | ';' | '?' | '!' | '(' | '[' | '\'') {
+-                break;
+-            }
+-
+-            match alacritty_terminal::grid::BidirectionalIterator::prev(&mut iter) {
+-                Some(indexed) => c = indexed.cell.c,
+-                None => break,
+-            }
+-        }
+-
+-        if start > iter.point() {
+-            None
+-        } else {
+-            Some(start..=iter.point())
+-        }
+-    }
+-
+-    /// Loop over submatches until a non-empty post-processed match is found.
+-    fn next_processed_match(&mut self, mut regex_match: alacritty_terminal::term::search::Match) {
+-        self.next_match = loop {
+-            if let Some(next_match) = self.hint_post_processing(&regex_match) {
+-                self.start = next_match.end().add(self.term, Boundary::Grid, 1);
+-                break Some(next_match);
+-            }
+-
+-            self.start = regex_match.start().add(self.term, Boundary::Grid, 1);
+-            if self.start > self.end {
+-                return;
+-            }
+-
+-            match self
+-                .term
+-                .regex_search_right(self.regex, self.start, self.end)
+-            {
+-                Some(rm) => regex_match = rm,
+-                None => return,
+-            }
+-        };
+-    }
+-}
+-
+-impl<'a, T> Iterator for HintPostProcessor<'a, T> {
+-    type Item = alacritty_terminal::term::search::Match;
+-
+-    fn next(&mut self) -> Option<Self::Item> {
+-        let next_match = self.next_match.take()?;
+-
+-        if self.start <= self.end
+-            && let Some(rm) = self
+-                .term
+-                .regex_search_right(self.regex, self.start, self.end)
+-        {
+-            self.next_processed_match(rm);
+-        }
+-
+-        Some(next_match)
+-    }
+-}
+-
+-impl Drop for Terminal {
+-    fn drop(&mut self) {
+-        // Ensure shutdown on terminal drop
+-        if let Err(err) = self.notifier.0.send(Msg::Shutdown) {
+-            log::warn!("Failed to send shutdown message on dropped terminal: {err}");
+-        }
+-    }
+-}
+ 
+ #[cfg(test)]
+ mod tests {
+@@ -1434,13 +1117,14 @@ mod tests {
+     #[cfg(unix)]
+     #[test]
+     fn round_trip_preserves_terminal_and_routes_events_to_new_tab() {
+-        let (tx, _rx) = mpsc::unbounded_channel();
++        let (tx, mut rx) = mpsc::unbounded_channel();
+         let terminal = Terminal::new(
+             2,
+             tx,
+-            Config::default(),
+             Options {
+-                shell: Some(tty::Shell::new("/bin/cat".into(), vec![])),
++                shell: Some(tty::Shell::new("/bin/sh".into(), vec!["-c".into(),
++                    r#"read -r word; printf '\033]2;detached\007\033_Ga=T,f=24,i=3,s=1,v=1,c=2,r=1,q=2;/wAA\033\\'; read -r done"#.into()
++                ])),
+                 ..Default::default()
+             },
+             &AppConfig::default(),
+@@ -1472,6 +1156,31 @@ mod tests {
+             (target, detached.active().unwrap().active())
+         );
+ 
++        // Exercise the real transport after moving the running session.
++        handle.lock().unwrap().input_no_scroll(b"hello\n".to_vec());
++        let until = Instant::now() + std::time::Duration::from_secs(5);
++        let mut got_title = false;
++        loop {
++            while let Ok((session, event)) = rx.try_recv() {
++                assert_eq!(session, 2);
++                if matches!(event,Event::Title(ref title) if title=="detached") {
++                    got_title = true;
++                }
++            }
++            let ready = {
++                let mut terminal = handle.lock().unwrap();
++                terminal.update();
++                got_title && !terminal.graphics.is_empty()
++            };
++            if ready {
++                break;
++            }
++            assert!(
++                Instant::now() < until,
++                "missing title or image in detached tab"
++            );
++            std::thread::sleep(std::time::Duration::from_millis(10));
++        }
+         assert_eq!(detached.move_active_to(Some(&mut main), origin), Some(true));
+         assert!(detached.sessions.is_empty());
+         let tabs = main.active().unwrap();
+@@ -1483,5 +1192,20 @@ mod tests {
+             tabs.data::<TerminalHandle>(moved).unwrap(),
+             &handle
+         ));
++        let mut terminal = handle.lock().unwrap();
++        terminal.update();
++        assert!(!terminal.graphics.is_empty());
++        terminal.input_no_scroll(b"done\n".to_vec());
++        let until = Instant::now() + std::time::Duration::from_secs(5);
++        loop {
++            if let Ok((2, Event::Exit)) = rx.try_recv() {
++                break;
++            }
++            assert!(
++                Instant::now() < until,
++                "missing shell exit after reattaching"
++            );
++            std::thread::sleep(std::time::Duration::from_millis(10));
++        }
+     }
+ }
+diff --git a/src/terminal_box.rs b/src/terminal_box.rs
+index 14f7c35..e6a7c06 100644
+--- a/src/terminal_box.rs
++++ b/src/terminal_box.rs
+@@ -1,12 +1,7 @@
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
+-use alacritty_terminal::{
+-    grid::Dimensions,
+-    index::{Column as TermColumn, Point as TermPoint, Side as TermSide},
+-    selection::{Selection, SelectionType},
+-    term::{TermMode, cell::Flags},
+-    vte::ansi::{CursorShape, NamedColor},
+-};
++use crate::ghostty::{Selection, SelectionType};
++use crate::screen::{Column as TermColumn, Flags, Point as TermPoint, Side as TermSide, TermMode};
+ use cosmic::{
+     Renderer,
+     cosmic_theme::palette::{WithAlpha, blend::Compose},
+@@ -45,6 +40,7 @@ use std::{
+     sync::Mutex,
+     time::{Duration, Instant},
+ };
++use vte::ansi::{CursorShape, NamedColor};
+ 
+ use crate::{Action, Terminal, TerminalScroll, menu::MenuState, terminal::Metadata};
+ 
+@@ -256,14 +252,16 @@ where
+         let view_position = layout.position() + [self.padding.left, self.padding.top].into();
+ 
+         // Draw cursor
+-        let cursor = terminal.term.lock().renderable_content().cursor;
++        let cursor = terminal.term.lock().cursor;
+         let mut col = cursor.point.column.0;
+         let line = cursor.point.line.0;
+         let width = terminal.size().cell_width;
+         let mut cursor_position = Vector::<f32>::ZERO;
+         let mut line_height = 0.0;
+         terminal.with_buffer(|buffer| {
+-            let layout = buffer.layout_runs().nth(line as usize).unwrap();
++            let Some(layout) = buffer.layout_runs().nth(line as usize) else {
++                return;
++            };
+             for glyph in layout.glyphs {
+                 cursor_position.x += glyph.w;
+                 let ch_width = if glyph.w > width { 2 } else { 1 };
+@@ -507,17 +505,7 @@ where
+             );
+         }
+ 
+-        #[cfg(feature = "ghostty-graphics")]
+-        let graphics = {
+-            let offset = terminal.term.lock().grid().display_offset();
+-            let frame = terminal.graphics.frame(
+-                terminal.size(),
+-                offset,
+-                Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32)),
+-            );
+-            frame.draw(renderer, 0);
+-            frame
+-        };
++        terminal.graphics.draw(renderer, view_position, 0);
+ 
+         // Render cell backgrounds that do not match default
+         terminal.with_buffer(|buffer| {
+@@ -736,8 +724,7 @@ where
+             }
+         });
+ 
+-        #[cfg(feature = "ghostty-graphics")]
+-        graphics.draw(renderer, 1);
++        terminal.graphics.draw(renderer, view_position, 1);
+         renderer.fill_raw(Raw {
+             buffer: terminal.buffer_weak(),
+             position: view_position,
+@@ -745,8 +732,7 @@ where
+             clip_bounds: Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32)),
+         });
+ 
+-        #[cfg(feature = "ghostty-graphics")]
+-        graphics.draw(renderer, 2);
++        terminal.graphics.draw(renderer, view_position, 2);
+ 
+         // Draw scrollbar
+         if let Some((start, end)) = terminal.scrollbar() {
+@@ -825,8 +811,8 @@ where
+         // Draw cursor (only when not scrolled, as cursor is at bottom of active area)
+         {
+             let term = terminal.term.lock();
+-            let display_offset = term.grid().display_offset();
+-            let cursor = term.renderable_content().cursor;
++            let display_offset = term.bar().1;
++            let cursor = term.cursor;
+             drop(term);
+ 
+             // Skip drawing cursor when scrolled - the cursor is below the visible viewport
+@@ -835,7 +821,8 @@ where
+             } else {
+                 let col = cursor.point.column.0;
+                 let line = cursor.point.line.0;
+-                let color = terminal.term.lock().colors()[NamedColor::Cursor]
++                let color = cursor
++                    .color
+                     .or(terminal.colors()[NamedColor::Cursor])
+                     .map(|rgb| Color::from_rgb8(rgb.r, rgb.g, rgb.b))
+                     .unwrap_or(Color::WHITE); // TODO default color from theme?
+@@ -917,6 +904,39 @@ where
+         let mut terminal = self.terminal.lock().unwrap();
+         let buffer_size = terminal.with_buffer(|buffer| buffer.size());
+ 
++        if state.is_focused
++            && let Event::Keyboard(event) = event
++            && let Some(stroke) = crate::keyboard::Stroke::from_event(event)
++        {
++            if !stroke.release {
++                if self.key_binds.keys().any(|binding| {
++                    binding.matches(stroke.modifiers, stroke.key, Some(&stroke.physical))
++                }) {
++                    shell.capture_event();
++                    return;
++                }
++                if matches!(stroke.key, Key::Named(Named::Escape))
++                    && terminal.term.lock().selection.take().is_some()
++                {
++                    terminal.update();
++                    shell.capture_event();
++                    return;
++                }
++            }
++            let encoded = terminal.term.lock().encode_key(stroke);
++            if let Some(bytes) = encoded {
++                if !bytes.is_empty() {
++                    if stroke.release {
++                        terminal.input_no_scroll(bytes);
++                    } else {
++                        terminal.input_scroll(bytes);
++                    }
++                }
++                shell.capture_event();
++                return;
++            }
++        }
++
+         let is_app_cursor = terminal.term.lock().mode().contains(TermMode::APP_CURSOR);
+         let is_mouse_mode = terminal.term.lock().mode().intersects(TermMode::MOUSE_MODE);
+         match event {
+@@ -951,6 +971,7 @@ where
+                 }
+                 cosmic::iced::window::Event::Unfocused => {
+                     state.is_focused = false;
++                    terminal.term.lock().reset_keys();
+                     state.autoscroll.stop();
+                     if let Some(on_window_unfocused) = &self.on_window_unfocused {
+                         shell.publish(on_window_unfocused());
+@@ -960,19 +981,11 @@ where
+             },
+             Event::Keyboard(KeyEvent::KeyPressed {
+                 key: Key::Named(named),
+-                physical_key,
+                 modified_key: Key::Named(modified_named),
+                 modifiers,
+                 text,
+                 ..
+             }) if state.is_focused && named == modified_named => {
+-                for key_bind in self.key_binds.keys() {
+-                    if key_bind.matches(*modifiers, &Key::Named(*named), Some(physical_key)) {
+-                        shell.capture_event();
+-                        return;
+-                    }
+-                }
+-
+                 let mod_no = calculate_modifier_number(state);
+                 let escape_code = match named {
+                     Named::Insert => csi("2", "~", mod_no),
+@@ -1077,16 +1090,7 @@ where
+                         shell.capture_event();
+                     }
+                     Named::Escape => {
+-                        //Escape with any modifier will cancel selection
+-                        let had_selection = {
+-                            let mut term = terminal.term.lock();
+-                            term.selection.take().is_some()
+-                        };
+-                        if had_selection {
+-                            terminal.update();
+-                        } else {
+-                            terminal.input_scroll(format!("{}{}", alt_prefix, "\x1B").into_bytes());
+-                        }
++                        terminal.input_scroll(format!("{}{}", alt_prefix, "\x1B").into_bytes());
+                         shell.capture_event();
+                     }
+ 
+@@ -1152,18 +1156,9 @@ where
+             Event::Keyboard(KeyEvent::KeyPressed {
+                 text,
+                 modifiers,
+-                key,
+-                physical_key,
+                 modified_key,
+                 ..
+             }) if state.is_focused => {
+-                for key_bind in self.key_binds.keys() {
+-                    if key_bind.matches(*modifiers, key, Some(physical_key)) {
+-                        shell.capture_event();
+-
+-                        return;
+-                    }
+-                }
+                 let character = text
+                     .as_ref()
+                     .and_then(|c| c.chars().next())
+@@ -1637,7 +1632,7 @@ fn get_hyperlink(
+     location: TermPoint,
+ ) -> Option<String> {
+     if let Some(link) = osc8_hyperlink_at(terminal, location) {
+-        return Some(link.uri().to_string());
++        return Some(link);
+     }
+     if let Some(match_) = terminal
+         .regex_matches
+@@ -1655,21 +1650,17 @@ fn get_hyperlink_id(
+     terminal: &std::sync::MutexGuard<'_, Terminal>,
+     location: TermPoint,
+ ) -> Option<String> {
+-    osc8_hyperlink_at(terminal, location).map(|link| link.id().to_string())
++    osc8_hyperlink_at(terminal, location)
+ }
+ 
+ fn osc8_hyperlink_at(
+     terminal: &std::sync::MutexGuard<'_, Terminal>,
+     location: TermPoint,
+-) -> Option<alacritty_terminal::term::cell::Hyperlink> {
++) -> Option<String> {
+     let term = terminal.term.lock();
+-    if location.line >= term.screen_lines() || location.column.0 >= term.columns() {
+-        return None;
+-    }
+-    let grid = term.grid();
+-    let cell = &grid[location];
++    let cell = term.cell(location)?;
+     if let Some(link) = cell.hyperlink() {
+-        return Some(link);
++        return Some(link.to_owned());
+     }
+     if cell
+         .flags
+@@ -1677,7 +1668,7 @@ fn osc8_hyperlink_at(
+         && location.column.0 > 0
+     {
+         let left = TermPoint::new(location.line, TermColumn(location.column.0 - 1));
+-        return grid[left].hyperlink();
++        return term.cell(left)?.hyperlink().map(str::to_owned);
+     }
+     None
+ }
+diff --git a/src/terminal_theme.rs b/src/terminal_theme.rs
+index 659644f..c92d90a 100644
+--- a/src/terminal_theme.rs
++++ b/src/terminal_theme.rs
+@@ -1,9 +1,7 @@
+-use alacritty_terminal::{
+-    term::color::Colors,
+-    vte::ansi::{NamedColor, Rgb},
+-};
++use crate::screen::Colors;
+ use hex_color::HexColor;
+ use std::{collections::HashMap, fs};
++use vte::ansi::{NamedColor, Rgb};
+ 
+ use crate::config::{
+     COSMIC_THEME_DARK, COSMIC_THEME_LIGHT, ColorScheme, ColorSchemeAnsi, ColorSchemeKind,
+@@ -264,7 +262,7 @@ pub fn export() {
+         // Ensure conversion to and from ColorScheme matches original theme
+         {
+             let theme_conv = Colors::from(&color_scheme);
+-            for i in 0..alacritty_terminal::term::color::COUNT {
++            for i in 0..crate::screen::COLOR_COUNT {
+                 assert_eq!(theme[i], theme_conv[i]);
+             }
+         }

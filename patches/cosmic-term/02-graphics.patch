@@ -1,0 +1,1134 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index d4e8beb..333cddb 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1475,6 +1475,7 @@ name = "cosmic-term"
+ version = "1.12.0"
+ dependencies = [
+  "alacritty_terminal",
++ "cc",
+  "clap_lex",
+  "cosmic-files",
+  "cosmic-text",
+@@ -1488,6 +1489,7 @@ dependencies = [
+  "log",
+  "open",
+  "paste",
++ "polling",
+  "regex",
+  "ron",
+  "rust-embed",
+diff --git a/Cargo.toml b/Cargo.toml
+index 1fd5301..1a02600 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,6 +7,7 @@ license = "GPL-3.0-only"
+ rust-version = "1.93"
+ 
+ [dependencies]
++polling = { version = "3", optional = true }
+ alacritty_terminal = "0.26.0"
+ hex_color = { version = "3", features = ["serde"] }
+ indexmap = "2"
+@@ -64,9 +65,11 @@ x11rb = "0.13"
+ fork = "0.12"
+ 
+ [build-dependencies]
++cc = { version = "1", optional = true }
+ xdgen = "0.1"
+ 
+ [features]
++ghostty-graphics = ["dep:cc", "dep:polling", "wgpu"]
+ default = ["dbus-config", "wgpu", "wayland", "password_manager"]
+ dbus-config = ["libcosmic/dbus-config"]
+ wgpu = ["libcosmic/wgpu", "cosmic-files/wgpu"]
+diff --git a/README.md b/README.md
+index d3beb57..8af9422 100644
+--- a/README.md
++++ b/README.md
+@@ -19,6 +19,41 @@ original pane. If that pane has closed, the tab goes to the focused
+ pane in the main window. Windows opened separately with **New window** run in
+ their own processes and cannot exchange tabs.
+ 
++## Experimental Kitty graphics on Linux
++
++The optional `ghostty-graphics` feature sends each tab's PTY output to
++libghostty-vt for image placement and to Alacritty for text and input.
++COSMIC draws the images with its existing renderer. This uses additional
++memory and CPU for the second terminal state. The two grids can diverge
++on complex reflows or cursor operations.
++
++To build, install the libpng development headers and use Zig 0.17.0 in a
++[Ghostty checkout](https://github.com/ghostty-org/ghostty/tree/d898337d17433100ae042a47a91934160f80c758)
++at commit `d898337d17433100ae042a47a91934160f80c758`.
++
++```sh
++# In Ghostty
++zig build -Demit-lib-vt -Doptimize=ReleaseFast
++
++# In cosmic-term
++export GHOSTTY_VT_PREFIX=/absolute/path/to/ghostty/zig-out
++cargo test --locked --features ghostty-graphics
++cargo run --locked --features ghostty-graphics
++```
++
++The build also looks in `target/ghostty` for `include/ghostty/vt.h` and
++`lib/libghostty-vt.a` if the environment variable is unset. Ghostty is
++linked statically.
++
++Run `python3 examples/ghostty-graphics/demo.py` from the repository in
++the new terminal to show a color chart. Pass a PNG path to show a picture.
++With Kitty tools installed, try `kitten icat image.png`.
++
++The feature supports direct RGB, RGBA and PNG transfers, including chunked
++data. Use `--transfer-mode=stream` for clients that need an explicit mode.
++File and shared memory transfers are disabled. Animation playback and the
++Kitty keyboard protocol are outside the scope of this feature.
++
+ ## Color Schemes
+ 
+ Custom color schemes can be imported from the `View -> Color schemes...` menu item.
+diff --git a/build.rs b/build.rs
+index fc799c2..2e5b4bc 100644
+--- a/build.rs
++++ b/build.rs
+@@ -2,6 +2,39 @@ use std::{env, fs, path::PathBuf};
+ use xdgen::{App, Context, FluentString};
+ 
+ fn main() {
++    #[cfg(feature = "ghostty-graphics")]
++    {
++        println!("cargo:rerun-if-env-changed=GHOSTTY_VT_PREFIX");
++        let prefix = env::var_os("GHOSTTY_VT_PREFIX")
++            .map(PathBuf::from)
++            .unwrap_or_else(|| PathBuf::from("target/ghostty"));
++        let lib = prefix.join("lib");
++        if !prefix.join("include/ghostty/vt.h").is_file() || !lib.join("libghostty-vt.a").is_file()
++        {
++            panic!(
++                "Set GHOSTTY_VT_PREFIX to a Ghostty zig-out directory with the static VT library (see README.md)"
++            );
++        }
++        println!("cargo:rerun-if-changed=src/ghostty.c");
++        println!(
++            "cargo:rerun-if-changed={}",
++            prefix.join("include").display()
++        );
++        println!(
++            "cargo:rerun-if-changed={}",
++            lib.join("libghostty-vt.a").display()
++        );
++        println!("cargo:rerun-if-changed=i18n");
++        println!("cargo:rerun-if-changed=res");
++        cc::Build::new()
++            .include(prefix.join("include"))
++            .define("GHOSTTY_STATIC", None)
++            .file("src/ghostty.c")
++            .compile("cosmic_ghostty");
++        println!("cargo:rustc-link-search=native={}", lib.display());
++        println!("cargo:rustc-link-lib=static=ghostty-vt");
++        println!("cargo:rustc-link-lib=png");
++    }
+     let id = "com.system76.CosmicTerm";
+     let ctx = Context::new("i18n", env::var("CARGO_PKG_NAME").unwrap()).unwrap();
+     let app = App::new(FluentString("cosmic-terminal"))
+diff --git a/examples/ghostty-graphics/README.md b/examples/ghostty-graphics/README.md
+new file mode 100644
+index 0000000..016feea
+--- /dev/null
++++ b/examples/ghostty-graphics/README.md
+@@ -0,0 +1,26 @@
++# Kitty graphics smoke test
++
++This standalone experiment checks whether COSMIC's wgpu renderer can draw
++a Kitty image parsed by libghostty-vt. It leaves the terminal backend and
++the system library unchanged.
++
++Build [Ghostty](https://github.com/ghostty-org/ghostty/tree/d898337d17433100ae042a47a91934160f80c758)
++at revision `d898337d17433100ae042a47a91934160f80c758` with Zig 0.17.0.
++
++```sh
++# In the Ghostty checkout
++zig build -Demit-lib-vt -Doptimize=ReleaseFast
++
++# In the cosmic-term checkout on Linux
++examples/ghostty-graphics/run.sh /path/to/ghostty/zig-out
++```
++
++The C fixture sends the query and a four-color RGBA image one byte at a
++time. It checks the acknowledgement, reads the visible image before and
++after a one-line scroll, and checks that deletion removes the placement.
++The Rust example draws each frame offscreen and checks every pixel, including
++the empty final frame. The small binary stream between the two programs
++is specific to this fixture.
++
++This does not test a PTY, interactive applications, PNG decoding, text
++compositing, or tab state. The terminal still uses alacritty_terminal.
+diff --git a/examples/ghostty-graphics/demo.py b/examples/ghostty-graphics/demo.py
+new file mode 100644
+index 0000000..fdea6f7
+--- /dev/null
++++ b/examples/ghostty-graphics/demo.py
+@@ -0,0 +1,34 @@
++"""Display a PNG or a sample color chart using Kitty's direct transfer mode."""
++
++import base64
++from pathlib import Path
++import sys
++
++
++def display(options, data):
++    encoded = base64.b64encode(data)
++    for start in range(0, len(encoded), 4096):
++        chunk = encoded[start:start + 4096]
++        more = int(start + len(chunk) < len(encoded))
++        controls = f"a=T,q=2,{options}," if start == 0 else ""
++        sys.stdout.buffer.write(
++            f"\033_G{controls}m={more};".encode() + chunk + b"\033\\"
++        )
++    sys.stdout.buffer.write(b"\r\n")
++    sys.stdout.buffer.flush()
++
++
++if __name__ == "__main__":
++    if len(sys.argv) > 1:
++        png = Path(sys.argv[1]).read_bytes()
++        if not png.startswith(b"\x89PNG\r\n\x1a\n"):
++            sys.exit("Expected a PNG file")
++        display("f=100", png)
++    else:
++        chart = bytes(
++            channel
++            for y in range(128)
++            for x in range(256)
++            for channel in (255 - x, 2 * y, x)
++        )
++        display("f=24,s=256,v=128", chart)
+diff --git a/examples/ghostty-graphics/fixture.c b/examples/ghostty-graphics/fixture.c
+new file mode 100644
+index 0000000..65189ad
+--- /dev/null
++++ b/examples/ghostty-graphics/fixture.c
+@@ -0,0 +1,87 @@
++// Feed a fixed Kitty stream to Ghostty. Emit two small binary frames on stdout.
++#include <ghostty/vt.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define CHECK(condition) do { if (!(condition)) { \
++    fprintf(stderr, "fixture failed at line %d: %s\n", __LINE__, #condition); \
++    exit(1); } } while (0)
++#define OK(call) CHECK((call) == GHOSTTY_SUCCESS)
++
++static void send_bytes(GhosttyTerminal term, const char *input) {
++    // Split across reads, as can happen with PTY traffic.
++    while (*input)
++        ghostty_terminal_vt_write(term, (const uint8_t *)input++, 1);
++}
++
++static bool supported;
++
++static void response(GhosttyTerminal term, void *data, const uint8_t *bytes, size_t len) {
++    (void)term;
++    (void)data;
++    const char expected[] = "\033_Gi=31;OK\033\\";
++    if (len == sizeof(expected) - 1 && memcmp(bytes, expected, len) == 0)
++        supported = true;
++}
++
++int main(void) {
++    GhosttyTerminal term = NULL;
++    GhosttyRenderState state = NULL;
++    GhosttyRenderStateImageIterator iter = NULL;
++    OK(ghostty_terminal_new(NULL, &term, 8, 4));
++    OK(ghostty_terminal_resize(term, 8, 4, 8, 16));
++    uint64_t limit = 1024 * 1024;
++    OK(ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &limit));
++    OK(ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)response));
++    send_bytes(term, "\033_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\033\\");
++    CHECK(supported);
++    fprintf(stderr, "Kitty graphics query acknowledged\n");
++    OK(ghostty_render_state_new(NULL, &state));
++    OK(ghostty_render_state_image_iterator_new(NULL, &iter));
++
++    const char *commands[] = {
++        "\033[3;4H\033_Ga=T,f=32,i=42,s=2,v=2,c=2,r=1,q=2;/wAA/wD/AP8AAP///////w==\033\\",
++        "\033[4;1H\n",
++        "\033_Ga=d,d=I,i=42,q=2\033\\",
++    };
++    for (int step = 0; step < 3; step++) {
++        send_bytes(term, commands[step]);
++        OK(ghostty_render_state_update(state, term));
++        OK(ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR, &iter));
++        if (step == 2) {
++            CHECK(!ghostty_render_state_image_iterator_next(iter));
++            putchar(1);
++            break;
++        }
++        CHECK(ghostty_render_state_image_iterator_next(iter));
++        int32_t col, row;
++        uint32_t width, height, id;
++        GhosttyRenderStateImageData keys[] = {
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_COL,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_WIDTH,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_HEIGHT,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID,
++        };
++        void *values[] = {&col, &row, &width, &height, &id};
++        OK(ghostty_render_state_image_get_multi(iter, 5, keys, values, NULL));
++        CHECK(id == 42 && col == 3 && row == 2 - step && width == 16 && height == 16);
++        CHECK(!ghostty_render_state_image_iterator_next(iter));
++        GhosttyKittyGraphics graphics = NULL;
++        OK(ghostty_terminal_get(term, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &graphics));
++        GhosttyKittyGraphicsImage image = ghostty_kitty_graphics_image(graphics, id);
++        CHECK(image != NULL);
++        GhosttyString pixels = {0};
++        OK(ghostty_kitty_graphics_image_get(image, GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS, &pixels));
++        CHECK(pixels.len == 16);
++        uint8_t header[] = {col, row, width, height};
++        CHECK(fwrite(header, 1, sizeof(header), stdout) == sizeof(header));
++        CHECK(fwrite(pixels.ptr, 1, pixels.len, stdout) == pixels.len);
++    }
++    ghostty_render_state_image_iterator_free(iter);
++    ghostty_render_state_free(state);
++    ghostty_terminal_free(term);
++    return 0;
++}
+diff --git a/examples/ghostty-graphics/main.rs b/examples/ghostty-graphics/main.rs
+new file mode 100644
+index 0000000..8725018
+--- /dev/null
++++ b/examples/ghostty-graphics/main.rs
+@@ -0,0 +1,71 @@
++//! Check libghostty-vt image placements against COSMIC's offscreen GPU output.
++use cosmic::iced::core::{
++    Color, Font, Pixels, Rectangle, Size,
++    image::{FilterMethod, Handle, Image, Renderer as _},
++    renderer::{Headless, Renderer as _},
++};
++use std::io::{self, Read};
++
++fn main() {
++    let runtime = tokio::runtime::Builder::new_current_thread()
++        .build()
++        .unwrap();
++    let mut renderer = runtime
++        .block_on(<cosmic::Renderer as Headless>::new(
++            Font::default(),
++            Pixels(16.0),
++            Some("wgpu"),
++        ))
++        .expect("wgpu unavailable");
++    let mut input = io::stdin().lock();
++    let viewport = Rectangle {
++        x: 0.,
++        y: 0.,
++        width: 64.,
++        height: 64.,
++    };
++    for row in [2, 1] {
++        renderer.reset(viewport);
++        // The helper emits a cell position, destination size, then 2x2 RGBA.
++        let mut frame = [0; 20];
++        input.read_exact(&mut frame).expect("missing Ghostty frame");
++        assert_eq!(frame[..4], [3, row, 16, 16]);
++        let [col, row, width, height] = frame[..4] else {
++            unreachable!()
++        };
++        let bounds = Rectangle {
++            x: f32::from(col) * 8.0,
++            y: f32::from(row) * 16.0,
++            width: width.into(),
++            height: height.into(),
++        };
++        let handle = Handle::from_rgba(2, 2, frame[4..].to_vec());
++        let image = Image::new(handle).filter_method(FilterMethod::Nearest);
++        renderer.draw_image(image, bounds, bounds);
++        let pixels = renderer.screenshot(Size::new(64, 64), 1.0, Color::BLACK);
++        assert_eq!(pixels.len(), 64 * 64 * 4);
++        for (i, pixel) in pixels.chunks_exact(4).enumerate() {
++            let (x, y) = (i % 64, i / 64);
++            let top = usize::from(row) * 16;
++            let expected = if (24..40).contains(&x) && (top..top + 16).contains(&y) {
++                [
++                    [255, 0, 0, 255],
++                    [0, 255, 0, 255],
++                    [0, 0, 255, 255],
++                    [255; 4],
++                ][(y - top) / 8 * 2 + (x - 24) / 8]
++            } else {
++                [0, 0, 0, 255]
++            };
++            assert_eq!(pixel, expected, "pixel at ({x},{y})");
++        }
++        println!("{} matched all pixels at row {row}", renderer.name());
++    }
++    let mut end = [0];
++    input.read_exact(&mut end).unwrap();
++    assert_eq!(end, [1], "missing deletion confirmation");
++    renderer.reset(viewport);
++    let blank = renderer.screenshot(Size::new(64, 64), 1.0, Color::BLACK);
++    assert_eq!(blank, [0, 0, 0, 255].repeat(64 * 64));
++    println!("Ghostty removed the placement");
++}
+diff --git a/examples/ghostty-graphics/run.sh b/examples/ghostty-graphics/run.sh
+new file mode 100755
+index 0000000..1a4e6db
+--- /dev/null
++++ b/examples/ghostty-graphics/run.sh
+@@ -0,0 +1,11 @@
++#!/usr/bin/env bash
++# Run from the repository root with the Ghostty zig-out prefix as argument.
++set -euo pipefail
++prefix=$(realpath "${1:?pass the path to Ghostty zig-out}")
++test -f "$prefix/lib/libghostty-vt.so" || { echo "Missing libghostty-vt.so in $prefix/lib" >&2; exit 1; }
++work=$(mktemp -d)
++trap 'rm "$work"/{fixture,frames} 2>/dev/null || true; rmdir "$work"' EXIT
++cc -std=c11 -Wall -Wextra -Werror -I"$prefix/include" examples/ghostty-graphics/fixture.c \
++    -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -lghostty-vt -o "$work/fixture"
++"$work/fixture" > "$work/frames"
++cargo run --locked --example ghostty-graphics < "$work/frames"
+diff --git a/src/ghostty.c b/src/ghostty.c
+new file mode 100644
+index 0000000..b41fa32
+--- /dev/null
++++ b/src/ghostty.c
+@@ -0,0 +1,162 @@
++// Keep Ghostty's versioned C types and enum values on this side of the ABI.
++#include <ghostty/vt.h>
++#include <png.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef struct {
++    GhosttyTerminal term;
++    GhosttyRenderState state;
++    GhosttyRenderStateImageIterator iter;
++} Graphics;
++
++#define LIMIT (64u * 1024 * 1024)
++
++static bool decode_png(void *ctx, const GhosttyAllocator *allocator,
++                       const uint8_t *bytes, size_t len, GhosttySysImage *out) {
++    (void)ctx;
++    png_image png = {.version = PNG_IMAGE_VERSION};
++    if (!png_image_begin_read_from_memory(&png, bytes, len)) return false;
++    png.format = PNG_FORMAT_RGBA;
++    bool ok = false;
++    if (png.width <= 8192 && png.height <= 8192 && PNG_IMAGE_SIZE(png) <= LIMIT) {
++        size_t size = PNG_IMAGE_SIZE(png);
++        uint8_t *pixels = ghostty_alloc(allocator, size);
++        if (pixels && png_image_finish_read(&png, NULL, pixels, 0, NULL)) {
++            *out = (GhosttySysImage){png.width, png.height, pixels, size};
++            ok = true;
++        } else if (pixels) {
++            ghostty_free(allocator, pixels, size);
++        }
++    }
++    png_image_free(&png);
++    return ok;
++}
++
++bool ct_init(void) {
++    return ghostty_sys_set(GHOSTTY_SYS_OPT_DECODE_PNG, (const void *)decode_png) == GHOSTTY_SUCCESS;
++}
++
++extern void ct_reply(void *, const uint8_t *, size_t);
++
++static void reply(GhosttyTerminal term, void *ctx, const uint8_t *data, size_t len) {
++    (void)term;
++    // The existing terminal already answers all non-graphics queries.
++    if (len >= 5 && !memcmp(data, "\033_G", 3)) ct_reply(ctx, data, len);
++}
++
++void ct_free(Graphics *g) {
++    if (g->iter) ghostty_render_state_image_iterator_free(g->iter);
++    if (g->state) ghostty_render_state_free(g->state);
++    if (g->term) ghostty_terminal_free(g->term);
++    free(g);
++}
++
++Graphics *ct_new(void *ctx, uint16_t cols, uint16_t rows) {
++    Graphics *g = calloc(1, sizeof(*g));
++    if (!g) return NULL;
++    uint64_t limit = LIMIT;
++    if (ghostty_terminal_new(NULL, &g->term, cols, rows) ||
++        ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_USERDATA, ctx) ||
++        ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)reply) ||
++        ghostty_terminal_set(g->term, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &limit) ||
++        ghostty_render_state_new(NULL, &g->state) ||
++        ghostty_render_state_image_iterator_new(NULL, &g->iter)) {
++        ct_free(g);
++        return NULL;
++    }
++    return g;
++}
++
++void ct_resize(Graphics *g, uint16_t cols, uint16_t rows, uint16_t w, uint16_t h) {
++    ghostty_terminal_resize(g->term, cols, rows, w, h);
++}
++
++void ct_write(Graphics *g, const uint8_t *bytes, size_t len) {
++    ghostty_terminal_vt_write(g->term, bytes, len);
++}
++
++typedef struct {
++    uint64_t history;
++    uint16_t x, y;
++} Cursor;
++
++Cursor ct_cursor(Graphics *g) {
++    Cursor cursor = {0};
++    GhosttyTerminalScrollbar bar = {0};
++    ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_CURSOR_X, &cursor.x);
++    ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &cursor.y);
++    ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar);
++    cursor.history = bar.total;
++    return cursor;
++}
++
++bool ct_frame(Graphics *g, size_t offset) {
++    GhosttyTerminalScrollbar bar = {0};
++    if (ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_SCROLLBAR, &bar)) return false;
++    size_t bottom = bar.total > bar.len ? bar.total - bar.len : 0;
++    size_t row = bottom > offset ? bottom - offset : 0;
++    if (bar.offset != row) {
++        GhosttyTerminalScrollViewport scroll = {
++            .tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW, .value.row = row
++        };
++        if (ghostty_terminal_scroll_viewport(g->term, scroll)) return false;
++    }
++    return !ghostty_render_state_update(g->state, g->term) &&
++           !ghostty_render_state_get(g->state, GHOSTTY_RENDER_STATE_DATA_IMAGE_ITERATOR, &g->iter);
++}
++
++// Pointers returned here are borrowed until the next Ghostty operation.
++typedef struct {
++    const uint8_t *pixels;
++    size_t len;
++    uint64_t generation;
++    uint32_t id, width, height, channels, layer;
++    int32_t col, row;
++    uint32_t dx, dy, w, h, sx, sy, sw, sh;
++} Placement;
++
++bool ct_next(Graphics *g, Placement *p) {
++    while (ghostty_render_state_image_iterator_next(g->iter)) {
++        GhosttyImageLayer layer;
++        const GhosttyRenderStateImageData keys[] = {
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_LAYER,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_COL,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_VIEWPORT_ROW,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_X,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_CELL_OFFSET_Y,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_WIDTH,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_PIXEL_HEIGHT,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_X,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_Y,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_WIDTH,
++            GHOSTTY_RENDER_STATE_IMAGE_DATA_SOURCE_HEIGHT,
++        };
++        void *values[] = {&p->id, &p->generation, &layer, &p->col, &p->row,
++                          &p->dx, &p->dy, &p->w, &p->h, &p->sx, &p->sy, &p->sw, &p->sh};
++        if (ghostty_render_state_image_get_multi(g->iter, sizeof(keys)/sizeof(*keys), keys, values, NULL)) continue;
++        p->layer = layer;
++        GhosttyKittyGraphics storage = NULL;
++        if (ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS, &storage) || !storage) continue;
++        GhosttyKittyGraphicsImage image = ghostty_kitty_graphics_image(storage, p->id);
++        if (!image) continue;
++        GhosttyString bytes;
++        GhosttyKittyImageFormat format;
++        if (ghostty_kitty_graphics_image_get_multi(image, 4,
++                (GhosttyKittyGraphicsImageData[]){
++                    GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,
++                    GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,
++                    GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,
++                    GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS},
++                (void *[]){&p->width, &p->height, &format, &bytes}, NULL)) continue;
++        if (format == GHOSTTY_KITTY_IMAGE_FORMAT_RGB) p->channels = 3;
++        else if (format == GHOSTTY_KITTY_IMAGE_FORMAT_RGBA) p->channels = 4;
++        else continue;
++        p->pixels = bytes.ptr;
++        p->len = bytes.len;
++        return true;
++    }
++    return false;
++}
+diff --git a/src/ghostty.rs b/src/ghostty.rs
+new file mode 100644
+index 0000000..c0851f7
+--- /dev/null
++++ b/src/ghostty.rs
+@@ -0,0 +1,439 @@
++//! Per-session Kitty graphics. Ghostty mirrors the PTY so it can resolve
++//! placements against the terminal grid, including alternate screens.
++use crate::terminal::{EventProxy, Size};
++use alacritty_terminal::{
++    event::{Event, EventListener, OnResize, WindowSize},
++    tty::{ChildEvent, EventedPty, EventedReadWrite, Pty},
++};
++use cosmic::iced::core::{
++    Rectangle,
++    image::{Handle, Image, Renderer as _},
++    renderer::Renderer as _,
++};
++use polling::{PollMode, Poller};
++use std::{
++    collections::HashMap,
++    ffi::c_void,
++    io::{self, Read},
++    ptr::NonNull,
++    sync::{Arc, Mutex, OnceLock},
++};
++
++#[repr(C)]
++#[derive(Default, Clone, Copy, PartialEq, Eq)]
++struct Cursor {
++    history: u64,
++    x: u16,
++    y: u16,
++}
++
++// Mirrors Placement in ghostty.c. Pixels never escape the locked frame read.
++#[repr(C)]
++#[derive(Default)]
++struct Placement {
++    pixels: *const u8,
++    len: usize,
++    generation: u64,
++    id: u32,
++    width: u32,
++    height: u32,
++    channels: u32,
++    layer: u32,
++    col: i32,
++    row: i32,
++    dx: u32,
++    dy: u32,
++    w: u32,
++    h: u32,
++    sx: u32,
++    sy: u32,
++    sw: u32,
++    sh: u32,
++}
++
++type Raw = *mut c_void;
++unsafe extern "C" {
++    fn ct_init() -> bool;
++    fn ct_new(ctx: Raw, cols: u16, rows: u16) -> Raw;
++    fn ct_free(g: Raw);
++    fn ct_resize(g: Raw, cols: u16, rows: u16, width: u16, height: u16);
++    fn ct_write(g: Raw, bytes: *const u8, len: usize);
++    fn ct_cursor(g: Raw) -> Cursor;
++    fn ct_frame(g: Raw, offset: usize) -> bool;
++    fn ct_next(g: Raw, p: *mut Placement) -> bool;
++}
++
++// Called synchronously by Ghostty. The boxed event proxy outlives the terminal.
++#[unsafe(no_mangle)]
++unsafe extern "C" fn ct_reply(ctx: Raw, bytes: *const u8, len: usize) {
++    let proxy = unsafe { &*ctx.cast::<EventProxy>() };
++    let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
++    if let Ok(reply) = std::str::from_utf8(bytes) {
++        proxy.send_event(Event::PtyWrite(reply.to_owned()));
++    }
++}
++
++struct State {
++    raw: NonNull<c_void>,
++    _events: Box<EventProxy>,
++    seen_graphics: bool,
++    cache: HashMap<(u32, u64), Handle>,
++}
++
++// The terminal has no thread affinity. All accesses, including destruction,
++// are exclusive and the renderer only receives owned handles.
++unsafe impl Send for State {}
++impl Drop for State {
++    fn drop(&mut self) {
++        unsafe { ct_free(self.raw.as_ptr()) };
++    }
++}
++
++#[derive(Clone)]
++pub struct Graphics(Arc<Mutex<State>>);
++
++impl Graphics {
++    pub fn new(size: WindowSize, events: EventProxy) -> io::Result<Self> {
++        static INIT: OnceLock<bool> = OnceLock::new();
++        if !*INIT.get_or_init(|| unsafe { ct_init() }) {
++            return Err(io::Error::other("Ghostty PNG callback unavailable"));
++        }
++        let mut events = Box::new(events);
++        let raw = NonNull::new(unsafe {
++            ct_new((&raw mut *events).cast(), size.num_cols, size.num_lines)
++        })
++        .ok_or_else(|| io::Error::other("cannot initialize Ghostty graphics"))?;
++        let graphics = Self(Arc::new(Mutex::new(State {
++            raw,
++            _events: events,
++            seen_graphics: false,
++            cache: HashMap::new(),
++        })));
++        graphics.resize(size);
++        Ok(graphics)
++    }
++
++    fn resize(&self, size: WindowSize) {
++        let state = self.0.lock().unwrap();
++        unsafe {
++            ct_resize(
++                state.raw.as_ptr(),
++                size.num_cols.max(1),
++                size.num_lines.max(1),
++                size.cell_width.max(1),
++                size.cell_height.max(1),
++            );
++        }
++    }
++
++    pub fn frame(&self, size: Size, offset: usize, viewport: Rectangle) -> Frame {
++        let mut state = self.0.lock().unwrap();
++        let raw = state.raw.as_ptr();
++        let mut frame = Frame::default();
++        if !state.seen_graphics || !unsafe { ct_frame(raw, offset) } {
++            return frame;
++        }
++        let mut visible = HashMap::new();
++        let mut p = Placement::default();
++        while unsafe { ct_next(raw, &mut p) } {
++            if p.sw == 0 || p.sh == 0 || p.w == 0 || p.h == 0 {
++                continue;
++            }
++            let dest = Rectangle {
++                x: viewport.x + p.col as f32 * size.cell_width + p.dx as f32,
++                y: viewport.y + p.row as f32 * size.cell_height + p.dy as f32,
++                width: p.w as f32,
++                height: p.h as f32,
++            };
++            let Some(clip) = dest.intersection(&viewport) else {
++                continue;
++            };
++            // Project the whole texture through the requested source rectangle.
++            let scale_x = dest.width / p.sw as f32;
++            let scale_y = dest.height / p.sh as f32;
++            let bounds = Rectangle {
++                x: dest.x - p.sx as f32 * scale_x,
++                y: dest.y - p.sy as f32 * scale_y,
++                width: p.width as f32 * scale_x,
++                height: p.height as f32 * scale_y,
++            };
++            let key = (p.id, p.generation);
++            let Some(handle) = visible
++                .get(&key)
++                .or_else(|| state.cache.get(&key))
++                .cloned()
++                .or_else(|| unsafe { p.copy_image() })
++            else {
++                continue;
++            };
++            visible.insert(key, handle.clone());
++            frame.0.push((p.layer, handle, bounds, clip));
++        }
++        state.cache = visible;
++        frame
++    }
++}
++
++impl Placement {
++    // Requires a live, unmodified Ghostty placement, borrowed under the mutex.
++    unsafe fn copy_image(&self) -> Option<Handle> {
++        let count = u64::from(self.width) * u64::from(self.height);
++        if self.pixels.is_null()
++            || count == 0
++            || count > 16 * 1024 * 1024
++            || !matches!(self.channels, 3 | 4)
++            || count * u64::from(self.channels) != self.len as u64
++        {
++            return None;
++        }
++        let pixels = unsafe { std::slice::from_raw_parts(self.pixels, self.len) };
++        let rgba = if self.channels == 3 {
++            pixels
++                .chunks_exact(3)
++                .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
++                .collect()
++        } else {
++            pixels.to_vec()
++        };
++        Some(Handle::from_rgba(self.width, self.height, rgba))
++    }
++}
++
++#[derive(Default)]
++pub struct Frame(Vec<(u32, Handle, Rectangle, Rectangle)>);
++impl Frame {
++    pub fn draw(&self, renderer: &mut cosmic::Renderer, layer: u32) {
++        for (z, handle, bounds, clip) in &self.0 {
++            if *z == layer {
++                renderer.with_layer(*clip, |r| {
++                    r.draw_image(Image::new(handle.clone()), *bounds, *clip);
++                });
++            }
++        }
++    }
++}
++
++// Alacritty ignores APC strings. Mirror only the cursor movement caused
++// by Kitty commands, leaving all other escape handling to Alacritty.
++#[derive(Default)]
++struct Stream {
++    prefix: u8,
++    start: Option<Cursor>,
++    pending: Vec<u8>,
++}
++
++impl Stream {
++    fn feed(&mut self, state: &mut State, bytes: &[u8]) {
++        let raw = state.raw.as_ptr();
++        let mut start = 0;
++        for (i, &byte) in bytes.iter().enumerate() {
++            if self.prefix == 2 && byte == b'G' && self.start.is_none() {
++                let part = &bytes[start..=i];
++                unsafe { ct_write(raw, part.as_ptr(), part.len()) };
++                self.start = Some(unsafe { ct_cursor(raw) });
++                state.seen_graphics = true;
++                self.pending.extend_from_slice(part);
++                start = i + 1;
++            } else if self.prefix == 1
++                && byte == b'\\'
++                && let Some(before) = self.start.take()
++            {
++                let part = &bytes[start..=i];
++                unsafe { ct_write(raw, part.as_ptr(), part.len()) };
++                self.pending.extend_from_slice(part);
++                start = i + 1;
++                let after = unsafe { ct_cursor(raw) };
++                if after != before {
++                    use std::io::Write;
++                    let scroll = after.history.saturating_sub(before.history);
++                    if scroll > 0 {
++                        write!(self.pending, "\x1b[{scroll}S").unwrap();
++                    }
++                    write!(
++                        self.pending,
++                        "\x1b[{};{}H",
++                        u32::from(after.y) + 1,
++                        u32::from(after.x) + 1
++                    )
++                    .unwrap();
++                }
++            } else if matches!(byte, 0x18 | 0x1a) || (self.prefix == 1 && byte != b'\\') {
++                self.start = None;
++            }
++            self.prefix = match (self.prefix, byte) {
++                (_, 0x1b) => 1,
++                (1, b'_') => 2,
++                _ => 0,
++            };
++        }
++        let tail = &bytes[start..];
++        if !tail.is_empty() {
++            unsafe { ct_write(raw, tail.as_ptr(), tail.len()) };
++            self.pending.extend_from_slice(tail);
++        }
++    }
++}
++
++pub struct GraphicsPty {
++    inner: Pty,
++    graphics: Graphics,
++    stream: Stream,
++}
++
++impl GraphicsPty {
++    pub fn new(inner: Pty, graphics: Graphics) -> Self {
++        Self {
++            inner,
++            graphics,
++            stream: Stream::default(),
++        }
++    }
++}
++
++impl Read for GraphicsPty {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        if self.stream.pending.is_empty() {
++            let count = self.inner.reader().read(buf)?;
++            let mut state = self.graphics.0.lock().unwrap();
++            if self.stream.prefix == 0
++                && self.stream.start.is_none()
++                && !buf[..count].contains(&0x1b)
++            {
++                // Keep ordinary text on the original read buffer.
++                unsafe { ct_write(state.raw.as_ptr(), buf.as_ptr(), count) };
++                return Ok(count);
++            }
++            self.stream.feed(&mut state, &buf[..count]);
++        }
++        let count = self.stream.pending.len().min(buf.len());
++        buf[..count].copy_from_slice(&self.stream.pending[..count]);
++        self.stream.pending.drain(..count);
++        Ok(count)
++    }
++}
++
++impl OnResize for GraphicsPty {
++    fn on_resize(&mut self, size: WindowSize) {
++        self.graphics.resize(size);
++        self.inner.on_resize(size);
++    }
++}
++
++impl EventedPty for GraphicsPty {
++    fn next_child_event(&mut self) -> Option<ChildEvent> {
++        self.inner.next_child_event()
++    }
++}
++
++impl EventedReadWrite for GraphicsPty {
++    type Reader = Self;
++    type Writer = <Pty as EventedReadWrite>::Writer;
++    fn reader(&mut self) -> &mut Self {
++        self
++    }
++    fn writer(&mut self) -> &mut Self::Writer {
++        self.inner.writer()
++    }
++    unsafe fn register(
++        &mut self,
++        poll: &Arc<Poller>,
++        event: polling::Event,
++        mode: PollMode,
++    ) -> io::Result<()> {
++        unsafe { self.inner.register(poll, event, mode) }
++    }
++    fn reregister(
++        &mut self,
++        poll: &Arc<Poller>,
++        event: polling::Event,
++        mode: PollMode,
++    ) -> io::Result<()> {
++        self.inner.reregister(poll, event, mode)
++    }
++    fn deregister(&mut self, poll: &Arc<Poller>) -> io::Result<()> {
++        self.inner.deregister(poll)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tokio::sync::mpsc;
++
++    const SIZE: Size = Size {
++        width: 80,
++        height: 64,
++        cell_width: 8.,
++        cell_height: 16.,
++    };
++    const VIEW: Rectangle = Rectangle {
++        x: 0.,
++        y: 0.,
++        width: 80.,
++        height: 64.,
++    };
++
++    fn session() -> (Graphics, mpsc::UnboundedReceiver<(u64, Event)>) {
++        let (tx, rx) = mpsc::unbounded_channel();
++        (
++            Graphics::new(SIZE.into(), EventProxy::new(1, tx, Arc::default())).unwrap(),
++            rx,
++        )
++    }
++
++    #[test]
++    fn replies_to_split_queries_without_echoing_other_terminal_responses() {
++        let (g, mut rx) = session();
++        let mut stream = Stream::default();
++        let input = b"hello\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
++        for byte in input {
++            stream.feed(&mut g.0.lock().unwrap(), &[*byte]);
++        }
++        assert_eq!(stream.pending, input);
++        assert!(matches!(rx.try_recv(), Ok((1, Event::PtyWrite(s))) if s == "\x1b_Gi=31;OK\x1b\\"));
++        assert!(rx.try_recv().is_err());
++    }
++
++    #[test]
++    fn image_tracks_scrollback_and_survives_alternate_screen() {
++        let (g, _rx) = session();
++        let mut stream = Stream::default();
++        let mut write = |bytes: &[u8]| stream.feed(&mut g.0.lock().unwrap(), bytes);
++        let frame = |offset| g.frame(SIZE, offset, VIEW);
++        write(b"\x1b[3;4H\x1b_Ga=T,f=24,i=3,s=1,v=1,c=2,r=1;/wAA\x1b\\");
++        let initial = frame(0);
++        let (_, image, bounds, _) = &initial.0[0];
++        assert_eq!(
++            (bounds.x, bounds.y, bounds.width, bounds.height),
++            (24., 32., 16., 16.)
++        );
++        assert!(matches!(image, Handle::Rgba {pixels, ..} if pixels.as_ref() == [255,0,0,255]));
++        write(b"\x1b[4;1H\n");
++        assert_eq!(frame(0).0[0].2.y, 16.);
++        assert_eq!(frame(1).0[0].2.y, 32.);
++        assert_eq!(frame(0).0[0].1.id(), image.id());
++        write(b"\x1b[?1049h");
++        assert!(frame(0).0.is_empty());
++        write(b"\x1b[?1049l");
++        assert_eq!(frame(0).0.len(), 1);
++        write(b"\x1b_Ga=d,d=I,i=3\x1b\\");
++        assert!(frame(0).0.is_empty());
++    }
++
++    #[test]
++    fn chunked_rgba_moves_text_cursor_only_after_final_chunk() {
++        let (g, _rx) = session();
++        let mut stream = Stream::default();
++        let first = b"\x1b_Ga=T,f=32,i=5,s=1,v=1,c=2,r=2,m=1;/wAA\x1b\\";
++        stream.feed(&mut g.0.lock().unwrap(), first);
++        assert_eq!(stream.pending, first);
++        assert!(g.frame(SIZE, 0, VIEW).0.is_empty());
++        stream.feed(&mut g.0.lock().unwrap(), b"\x1b_Gm=0;/w==\x1b\\text");
++        assert_eq!(g.frame(SIZE, 0, VIEW).0.len(), 1);
++        assert!(
++            stream.pending.ends_with(b"\x1b[2;3Htext"),
++            "{:?}",
++            stream.pending
++        );
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index 14b251b..a1d9be1 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -54,6 +54,8 @@ use config::{
+     ProfileId,
+ };
+ mod config;
++#[cfg(feature = "ghostty-graphics")]
++mod ghostty;
+ mod mouse_reporter;
+ 
+ use icon_cache::IconCache;
+diff --git a/src/terminal.rs b/src/terminal.rs
+index d2c1e59..013a47b 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -97,6 +97,16 @@ impl From<Size> for WindowSize {
+ #[derive(Clone)]
+ pub struct EventProxy(u64, mpsc::UnboundedSender<(u64, Event)>, Arc<AtomicBool>);
+ 
++impl EventProxy {
++    pub fn new(
++        session: u64,
++        tx: mpsc::UnboundedSender<(u64, Event)>,
++        wakeup: Arc<AtomicBool>,
++    ) -> Self {
++        Self(session, tx, wakeup)
++    }
++}
++
+ impl EventListener for EventProxy {
+     fn send_event(&self, event: Event) {
+         if matches!(&event, Event::Wakeup | Event::MouseCursorDirty)
+@@ -104,6 +114,13 @@ impl EventListener for EventProxy {
+         {
+             return;
+         }
++        // icat uses the end of the DA1 response as a barrier after querying
++        // Kitty. Report ANSI color (22) so clients requiring parameters see it.
++        #[cfg(feature = "ghostty-graphics")]
++        let event = match event {
++            Event::PtyWrite(s) if s == "\x1b[?6c" => Event::PtyWrite("\x1b[?6;22c".into()),
++            other => other,
++        };
+         //TODO: handle error
+         let _ = self.1.send((self.0, event));
+     }
+@@ -332,6 +349,8 @@ impl Metadata {
+ }
+ 
+ pub struct Terminal {
++    #[cfg(feature = "ghostty-graphics")]
++    pub graphics: crate::ghostty::Graphics,
+     pub context_menu: Option<MenuState>,
+     pub metadata_set: IndexSet<Metadata>,
+     pub needs_update: bool,
+@@ -417,7 +436,7 @@ impl Terminal {
+             cell_height,
+         };
+         let wakeup_pending = Arc::new(AtomicBool::new(false));
+-        let event_proxy = EventProxy(session, event_tx, wakeup_pending.clone());
++        let event_proxy = EventProxy::new(session, event_tx, wakeup_pending.clone());
+         let term = Arc::new(FairMutex::new(Term::new(
+             config,
+             &size,
+@@ -431,12 +450,19 @@ impl Terminal {
+         #[cfg(windows)]
+         let shell_pid = pty.child_watcher().pid().map(|pid| pid.get());
+ 
++        #[cfg(feature = "ghostty-graphics")]
++        let graphics = crate::ghostty::Graphics::new(size.into(), event_proxy.clone())?;
++        #[cfg(feature = "ghostty-graphics")]
++        let pty = crate::ghostty::GraphicsPty::new(pty, graphics.clone());
++
+         let pty_event_loop =
+             EventLoop::new(term.clone(), event_proxy, pty, options.drain_on_exit, false)?;
+         let notifier = Notifier(pty_event_loop.channel());
+         let _pty_join_handle = pty_event_loop.spawn();
+ 
+         Ok(Self {
++            #[cfg(feature = "ghostty-graphics")]
++            graphics,
+             active_regex_match: None,
+             active_hyperlink_id: None,
+             url_regex_search: url_regex_search(),
+diff --git a/src/terminal_box.rs b/src/terminal_box.rs
+index 5116ed9..14f7c35 100644
+--- a/src/terminal_box.rs
++++ b/src/terminal_box.rs
+@@ -507,6 +507,18 @@ where
+             );
+         }
+ 
++        #[cfg(feature = "ghostty-graphics")]
++        let graphics = {
++            let offset = terminal.term.lock().grid().display_offset();
++            let frame = terminal.graphics.frame(
++                terminal.size(),
++                offset,
++                Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32)),
++            );
++            frame.draw(renderer, 0);
++            frame
++        };
++
+         // Render cell backgrounds that do not match default
+         terminal.with_buffer(|buffer| {
+             for run in buffer.layout_runs() {
+@@ -724,6 +736,8 @@ where
+             }
+         });
+ 
++        #[cfg(feature = "ghostty-graphics")]
++        graphics.draw(renderer, 1);
+         renderer.fill_raw(Raw {
+             buffer: terminal.buffer_weak(),
+             position: view_position,
+@@ -731,6 +745,9 @@ where
+             clip_bounds: Rectangle::new(view_position, Size::new(view_w as f32, view_h as f32)),
+         });
+ 
++        #[cfg(feature = "ghostty-graphics")]
++        graphics.draw(renderer, 2);
++
+         // Draw scrollbar
+         if let Some((start, end)) = terminal.scrollbar() {
+             let scrollbar_y = start * view_h as f32;

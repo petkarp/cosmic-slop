@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Apply one complete series to a new checkout. Never modify a source tree in place.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+if [[ $# != 2 ]]; then echo "Usage: $0 COMPONENT NEW_DIRECTORY" >&2; exit 2; fi
+component=$1
+dest=$2
+rev=$(awk -v name="$component" '$1 == name {print $2}' "$here/bases")
+[[ $rev =~ ^[0-9a-f]{40}$ ]] || { echo "Unknown component" >&2; exit 2; }
+mkdir -- "$dest"
+cd -- "$dest"
+git init -q
+git remote add origin "https://github.com/pop-os/$component.git"
+git fetch --depth=1 origin "$rev"
+git checkout -q --detach "$rev"
+for patch in "$here/patches/$component/"*.patch; do
+    echo "Applying $(basename "$patch")"
+    git apply --index --whitespace=nowarn "$patch"
+done
+git write-tree
