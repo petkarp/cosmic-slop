@@ -1,6 +1,20 @@
-# cosmic-slop
+# ![COSMIC SLOP](assets/cosmic-slop.png)
 
-A personal patch collection for the Rust COSMIC desktop. Each series starts at a pinned [System76 upstream commit](bases). The patches are ordinary Git diffs, so you can read them here, apply them without a fork, or port one change to your own branch.
+## TL;DR
+
+Ten unofficial patches for the COSMIC desktop, terminal and dock.
+
+- **Smoother motion.** Workspace Grid follows the display’s refresh rate, targeting **60 FPS at 60 Hz** and **100 FPS at 100 Hz**. The compositor reduces expensive blur work when frames run late.
+- **Lower input latency.** The compositor skips redundant redraws and adjusts when rendering starts on each display. The included latency probe lets you measure the result on your hardware.
+- **Ghostty inside COSMIC Terminal.** **libghostty-vt** powers terminal emulation. Display inline images, use the Kitty keyboard protocol and drag live tabs between windows.
+- **Windows that follow your input.** Reverse a minimize or maximize animation mid-flight, preview a new tile layout while dragging, and resize without stretching terminal text.
+- **A spatial overview and a magnifying dock.** Super+V keeps previews where your windows are. Dock icons grow near the pointer while their click targets stay put.
+
+Frame rates are targets. Actual latency and frame pacing depend on your hardware and workload. [See what was tested](TESTING.md#results-for-the-v24-patch-set) · [Browse the patches](#patch-guide) · [Try them](#apply-and-verify)
+
+## Source repositories
+
+Each series starts at a pinned [System76 upstream commit](bases). The patches are ordinary Git diffs, so you can read them here, apply them without a fork, or port one change to your own branch.
 
 | Component | Upstream base | Source and history |
 | --- | --- | --- |
