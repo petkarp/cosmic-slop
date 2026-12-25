@@ -2,6 +2,22 @@
 
 Run [`./verify`](verify) from this repository to check every base revision, patch order and final source tree. Then use the [build commands](README.md#build-and-test) in separate checkouts. The following checks exercise behavior that a matching Git tree cannot establish.
 
+## Display pacing and latency
+
+Run `python3 benchmarks/report.py` from this repository to recalculate the README tables with the Python standard library. The [sample files](benchmarks) contain relative timings and pixel offsets. Each comparison comes from one machine and one run per condition.
+
+The [v36 benchmark](https://github.com/petkarp/cosmic-comp/blob/43c5e7c615d7c3ee8ff12a104ada755453d9b7f5/performance-dashboard/benchmark.py) ran a one-pixel Wayland client on two fixed-refresh outputs. To collect new samples, follow the [dashboard instructions](https://github.com/petkarp/cosmic-comp/blob/43c5e7c615d7c3ee8ff12a104ada755453d9b7f5/performance-dashboard/README.md#repeatable-presentation-benchmark) on a native COSMIC session.
+
+- [Presentation intervals](benchmarks/intervals.csv) are in nanoseconds. FPS is the interval count divided by total elapsed seconds. The dashboard counts gaps longer than 1.5 refresh periods as late, approximately 25 ms here.
+- [Commit-to-presentation samples](benchmarks/latency.csv) came from separate runs on each display. The analyzer uses the first presentation as a reference and measures the next 192 commits. **24 of 192** built-in samples and **95 of 192** external samples took at least one refresh period. These counts describe the wait for individual commits. They do not count dropped frames.
+- For p95 the dashboard sorts the values and uses zero-based index `floor(0.95 × sample count)`. The display measurements establish a baseline. There was no stock COSMIC control for this run.
+
+## Live resize accuracy
+
+A nested compositor test moved the pointer along one axis, reversed direction, returned to the starting position and released the divider. One synthetic client waited 120 ms before responding to size changes. The test recorded 75 images per axis and version, including the release and settling period. Each step waited for the capture to finish, so elapsed time varied between runs.
+
+The [divider samples](benchmarks/divider.csv) give the target displacement and the detected window edge displacement from their respective starting positions. Absolute error is the distance between those displacements. The worst error fell from 90 px in v27 to 0 px in v28 on both axes. This measures placement accuracy at capture time. It cannot establish input latency or the time until new application content appears.
+
 ## Terminal
 
 - Run a long-lived command such as `watch date` in a tab. Detach the tab, drag it back and confirm that the same command continues running.
@@ -11,7 +27,7 @@ Run [`./verify`](verify) from this repository to check every base revision, patc
 
 ## Terminal pointer stress test
 
-A three-second fire animation ran in a 172-column, 38-row terminal under a nested COSMIC compositor using software rendering. A synthetic pointer moved over the window at a requested 1 ms interval. The test counted Wayland `damage_buffer` requests during the animation as a proxy for frame submissions, including the start and end boundaries when calculating gaps.
+A three-second fire animation ran in a 172-column, 38-row terminal under a nested COSMIC compositor using software rendering. A synthetic pointer moved over the window at a requested 1 ms interval. The [terminal samples](benchmarks/terminal.csv) give elapsed microseconds from each run’s start. The test counted Wayland `damage_buffer` requests during the animation as a proxy for frame submissions, including the start and end boundaries when calculating gaps.
 
 | Build | Stationary submissions | Moving submissions | Longest gap while moving |
 | --- | ---: | ---: | ---: |

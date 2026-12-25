@@ -11,7 +11,33 @@
 - **Target 60 FPS at 60 Hz and 100 FPS at 100 Hz.** Grid follows the display refresh rate. The compositor schedules redraws per display, reduces hidden workspace wakeups and [adjusts expensive blur](#what-the-frame-budget-measures) when frames run late.
 - **Measure latency and energy.** The [performance dashboard](https://github.com/petkarp/cosmic-comp/tree/bb5ca3d02de4d39f71d67c78176584e8e554cd08/performance-dashboard) includes a presentation benchmark, commit-to-presentation latency probe and CSV energy logging on supported hardware.
 
-**Terminal pointer test** · In a three-second nested test with rapid pointer motion, the longest gap between frame submissions fell from **1,309 ms to 55 ms**. [Test setup and limits](TESTING.md#terminal-pointer-stress-test) · [Browse patches](#patch-guide) · [Apply and verify](#apply-and-verify)
+[Browse patches](#patch-guide) · [Apply and verify](#apply-and-verify) · [Run the checks](TESTING.md)
+
+## Performance
+
+### Two 60 Hz displays on one laptop
+
+A 15-second presentation probe ran on both displays together. Each recorded **897 intervals with zero gaps over 25 ms**. Separate latency tests show why two displays can deliver the same FPS and still feel different.
+
+| Display | Presentation rate | Frame interval · p95 | Commit to presentation · median | Commit to presentation · p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Built-in | 60.00 FPS | 16.68 ms | 10.53 ms | 18.15 ms |
+| External | 60.00 FPS | 16.67 ms | 16.07 ms | 27.51 ms |
+
+Measured on an Intel Core Ultra 5 238V running compositor v36. The probe updates one pixel. Latency starts when the client commits a frame, so it excludes physical input and app processing. Full-screen workloads and 100 Hz displays need separate tests.
+
+### Before and after
+
+| Nested test | Before | After |
+| --- | ---: | ---: |
+| [Terminal](TESTING.md#terminal-pointer-stress-test) · longest pause during rapid pointer motion | 1,309 ms | **55 ms** |
+| Terminal · frame submissions in the same three seconds | 6 | **69** |
+| [Live resize](TESTING.md#live-resize-accuracy) · median horizontal divider error | 40 px | **0 px** |
+| Live resize · median vertical divider error | 36 px | **0 px** |
+
+Terminal compares the previous installation with `f04e5b5`. Resize compares v27 with v28 while a client delays its redraw by 120 ms. Zero error means the divider matched the requested position in the sampled images. The app could still be redrawing.
+
+[Methods and limitations](TESTING.md#display-pacing-and-latency) · [Timing samples](benchmarks) · [Recalculate the tables](benchmarks/report.py)
 
 ## Source repositories
 
