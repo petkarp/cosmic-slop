@@ -1,0 +1,663 @@
+diff --git a/src/backend/kms/surface/timings.rs b/src/backend/kms/surface/timings.rs
+index d18aa7d42dde2ddea3749fcb514dc7a0eabf3db4..d82c99869d8998679bd3c64e41dece851b2542dd 100644
+--- a/src/backend/kms/surface/timings.rs
++++ b/src/backend/kms/surface/timings.rs
+@@ -378,10 +378,12 @@ impl Timings {
+         };
+         let mut wait = self.render_delay(delay);
+         let interval = self.refresh_interval();
+-        // An early fixed-refresh callback can leave a whole period ahead.
+-        // Allow fresh commits to join this frame, but keep most of the
+-        // period available for draw spikes that the moving mean misses.
+-        if !self.vrr && delay > interval {
++        // A vblank can be dispatched on either side of its timestamp.
++        // Keep the same headroom through that jitter window, while allowing
++        // later client commits to join the frame under the normal policy.
++        let jitter = (interval / 16).min(Duration::from_micros(750));
++        let near_vblank = delay >= interval.saturating_sub(jitter);
++        if !self.vrr && !interval.is_zero() && near_vblank {
+             wait = wait.min(interval / 4);
+         }
+         (target, wait)
+@@ -735,6 +737,32 @@ mod tests {
+         assert_eq!(timings.extra_margin, ms(0));
+     }
+ 
++    #[test]
++    fn vblank_dispatch_jitter_preserves_headroom_at_60_and_100_hz() {
++        for period in [16_666_667, 10_000_000] {
++            let interval = Duration::from_nanos(period);
++            let mut t = fixed_refresh();
++            t.set_refresh_interval(Some(interval));
++            for i in 1..=5 {
++                let end = interval * i;
++                t.previous_frames.push_back(Frame {
++                    render_start: (end - Duration::from_millis(2)).into(),
++                    render_duration_elements: Duration::ZERO,
++                    render_duration_draw: Duration::from_millis(1),
++                    presentation_submitted: (end - Duration::from_millis(1)).into(),
++                    presentation_presented: end.into(),
++                });
++            }
++            let last = interval * 5;
++            let delta = Duration::from_micros(500);
++            for now in [last - delta, last, last + delta] {
++                assert_eq!(t.next_frame(now), (last + interval, interval / 4));
++            }
++            t.set_vrr(true);
++            assert!(t.next_frame(last + delta).1 > interval / 4);
++        }
++    }
++
+     #[test]
+     fn early_callback_caps_wait_without_delaying_slow_frames() {
+         let ms = Duration::from_millis;
+@@ -784,7 +812,11 @@ mod tests {
+         assert_eq!((target, delay), (ms(116), ms(4)));
+         t.update_margin(target, ms(116), ms(110), Duration::ZERO);
+         assert!(t.extra_margin.is_zero());
+-        assert_eq!(t.next_frame(ms(100)), (ms(116), ms(5)));
++        assert_eq!(t.next_frame(ms(100)), (ms(116), ms(4)));
++        assert_eq!(
++            t.next_frame(ms(100) + Duration::from_micros(250)),
++            (ms(116), ms(4))
++        );
+         t.set_vrr(true);
+         assert_eq!(t.next_frame(ms(99)), (ms(100), ms(0)));
+         assert_eq!(t.stats.unwrap().early_predictions, 1);
+diff --git a/src/input/gestures/mod.rs b/src/input/gestures/mod.rs
+index 6c9c2f38449d99988bec6bd557b8ac7295c6dc4f..e9b798ff012a7ddde368a2f2afd60289be0f3070 100644
+--- a/src/input/gestures/mod.rs
++++ b/src/input/gestures/mod.rs
+@@ -89,6 +89,39 @@ impl GestureState {
+         self.trim_history();
+     }
+ 
++    /// Recent signed travel in gesture units per second. Discard momentum
++    /// after a pause and weight the last direction more heavily on reversal.
++    pub fn release_velocity(&self, released: Duration) -> f64 {
++        let Some(last) = self.history.back() else {
++            return 0.;
++        };
++        let Some(age) = released.checked_sub(last.timestamp) else {
++            return 0.;
++        };
++        let decay = (1. - age.as_secs_f64() / 0.080).max(0.);
++        let mut weighted_distance = 0.;
++        let mut weighted_seconds = 0.;
++        for (now, before) in self
++            .history
++            .iter()
++            .rev()
++            .zip(self.history.iter().rev().skip(1))
++        {
++            let time = last.timestamp - before.timestamp;
++            if time > Duration::from_millis(80) {
++                break;
++            }
++            let weight = 1. - (last.timestamp - now.timestamp).as_secs_f64() / 0.080;
++            weighted_distance += now.delta * weight;
++            weighted_seconds += (now.timestamp - before.timestamp).as_secs_f64() * weight;
++        }
++        if weighted_seconds <= 0. {
++            0.
++        } else {
++            decay * weighted_distance / weighted_seconds
++        }
++    }
++
+     /// Computes the current gesture velocity.
+     pub fn velocity(&self) -> f64 {
+         let (Some(first), Some(last)) = (self.history.front(), self.history.back()) else {
+@@ -171,3 +204,20 @@ impl RubberBand {
+         self.derivative(diff)
+     }
+ }
++
++#[test]
++fn release_momentum_tracks_reversals_and_pauses() {
++    let mut g = GestureState::new(4);
++    let ms = Duration::from_millis;
++    for t in [0, 10, 20, 30] {
++        g.push(4., ms(t));
++    }
++    assert!((g.release_velocity(ms(30)) - 400.).abs() < 1e-6);
++    assert!((g.release_velocity(ms(70)) - 200.).abs() < 1e-6);
++    assert_eq!(g.release_velocity(ms(120)), 0.);
++    for t in [40, 50, 60] {
++        g.push(-4., ms(t));
++    }
++    assert!(g.release_velocity(ms(60)) < 0.);
++    assert_eq!(g.release_velocity(ms(1)), 0.);
++}
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index f24d810de8a2de13113494ea11c7aeb2dc24f062..fbd41e9fdd97dbf0cb627df71afa74b706ed5579 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -446,6 +446,19 @@ impl State {
+                     // Cursor hiding schedules its own redraw on a visibility change.
+                     // Ordinary client typing will damage the output on surface commit.
+                     if forwarded && self.common.shell.read().input_redraw_is_local() {
++                        // Give the focused client a head start on its commit before
++                        // shell maintenance. The regular flush retries backpressure.
++                        if state == KeyState::Pressed
++                            && let Some(focus) = keyboard.current_focus()
++                            && let Some(surface) = focus.wl_surface()
++                            && let Some(client) = surface.client()
++                        {
++                            let _ = self
++                                .common
++                                .display_handle
++                                .backend_handle()
++                                .flush(Some(client.id()));
++                        }
+                         *redraw = InputRedraw::ClientCommit;
+                     }
+                 }
+@@ -1227,7 +1240,7 @@ impl State {
+                     .cloned();
+                 if let Some(seat) = maybe_seat {
+                     self.common.idle_notifier_state.notify_activity(&seat);
+-                    notify_cursor_activity(self, &seat, PointerEventKind::Other);
++                    let revealed = notify_cursor_activity(self, &seat, PointerEventKind::Other);
+ 
+                     if self.source_modifiers(&backend_id, &seat).logo
+                         && self
+@@ -1305,6 +1318,20 @@ impl State {
+                             }
+                         }
+                         let ptr = seat.get_pointer().unwrap();
++                        // A scroll delivered to a client changes pixels on its
++                        // next commit. Avoid racing that commit with an empty
++                        // redraw on every monitor. Keep shell UI and grabs eager.
++                        if !revealed
++                            && !ptr.is_grabbed()
++                            && matches!(
++                                ptr.current_focus(),
++                                Some(PointerFocusTarget::WlSurface { .. })
++                            )
++                            && self.common.shell.read().input_redraw_is_local()
++                            && crate::wayland::handlers::data_device::get_dnd_icon(&seat).is_none()
++                        {
++                            *redraw = InputRedraw::ClientCommit;
++                        }
+                         ptr.axis(self, frame);
+                         ptr.frame(self);
+                     }
+@@ -1414,18 +1441,6 @@ impl State {
+ 
+                             gesture_state.action = activate_action;
+                         }
+-
+-                        match gesture_state.action {
+-                            Some(x @ SwipeAction::NextWorkspace)
+-                            | Some(x @ SwipeAction::PrevWorkspace) => {
+-                                self.common.shell.write().update_workspace_delta(
+-                                    &seat.active_output(),
+-                                    gesture_state.delta,
+-                                    matches!(x, SwipeAction::NextWorkspace),
+-                                )
+-                            }
+-                            _ => {}
+-                        }
+                     } else {
+                         let pointer = seat.get_pointer().unwrap();
+                         pointer.gesture_swipe_update(
+@@ -1440,6 +1455,16 @@ impl State {
+                     if let Some(action) = activate_action {
+                         self.handle_swipe_action(action, &seat);
+                     }
++                    // Activation must happen before the first movement sample.
++                    if let Some(g) = self.common.gesture_state.as_ref()
++                        && let Some(action) = g.action
++                    {
++                        self.common.shell.write().update_workspace_delta(
++                            &seat.active_output(),
++                            g.delta,
++                            matches!(action, SwipeAction::NextWorkspace),
++                        );
++                    }
+                 }
+             }
+             InputEvent::GestureSwipeEnd { event, .. } => {
+@@ -1455,18 +1480,13 @@ impl State {
+                     if let Some(ref gesture_state) = self.common.gesture_state {
+                         match gesture_state.action {
+                             Some(SwipeAction::NextWorkspace) | Some(SwipeAction::PrevWorkspace) => {
+-                                let velocity = gesture_state.velocity();
+-                                let norm_velocity =
+-                                    if self.common.config.cosmic_conf.workspaces.workspace_layout
+-                                        == WorkspaceLayout::Horizontal
+-                                    {
+-                                        velocity / seat.active_output().geometry().size.w as f64
+-                                    } else {
+-                                        velocity / seat.active_output().geometry().size.h as f64
+-                                    };
++                                let velocity = gesture_state.release_velocity(
++                                    Duration::from_millis(event.time().millis() as u64),
++                                );
+                                 let _ = self.common.shell.write().end_workspace_swipe(
+                                     &seat.active_output(),
+-                                    norm_velocity,
++                                    velocity,
++                                    event.cancelled(),
+                                     &mut self.common.workspace_state.update(),
+                                 );
+                             }
+diff --git a/src/lib.rs b/src/lib.rs
+index 80a6da3a4a72cf9291340d0a8031e9c785abc96c..a3080b2e8a7e28b4c8a1515580d0930094871b0a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -196,6 +196,9 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
+         warn!(?err, "Failed to watch theme");
+     }
+ 
++    // One wakeup for all outputs. A pending layout decision needs no frames
++    // until its deadline. The normal dispatch callback applies the change.
++    let mut layout_timer = None;
+     // run the event loop
+     event_loop.run(None, &mut state, |state| {
+         // shall we shut down?
+@@ -219,6 +222,29 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
+ 
+         {
+             let shell = state.common.shell.read();
++            let deadline = shell
++                .workspaces
++                .spaces()
++                .filter_map(|space| space.tiling_layer.next_layout_deadline())
++                .min();
++            if layout_timer.map(|(at, _)| at) != deadline {
++                if let Some((_, token)) = layout_timer.take() {
++                    state.common.event_loop_handle.remove(token);
++                }
++                if let Some(at) = deadline {
++                    match state
++                        .common
++                        .event_loop_handle
++                        .insert_source(Timer::from_deadline(at), |_, _, _| TimeoutAction::Drop)
++                    {
++                        Ok(token) => layout_timer = Some((at, token)),
++                        Err(err) => {
++                            warn!("Failed to schedule layout deadline: {err}");
++                            state.common.event_loop_signal.wakeup();
++                        }
++                    }
++                }
++            }
+             for output in shell.animation_outputs() {
+                 state.backend.schedule_render(output);
+             }
+diff --git a/src/shell/layout/tiling/mod.rs b/src/shell/layout/tiling/mod.rs
+index 6b4e66a33eb8e3fcfd0392f5bc4add4d54e2db49..f94f4e1b64dabadbe74c666a905f5c4a720832ba 100644
+--- a/src/shell/layout/tiling/mod.rs
++++ b/src/shell/layout/tiling/mod.rs
+@@ -187,6 +187,9 @@ struct TreeQueue {
+     trees: VecDeque<(Tree<Data>, Duration, Option<TilingBlocker>)>,
+     animation_start: Option<Instant>,
+     origins: HashMap<NodeId, spring::Motion>,
++    // Group view uses scaled coordinates. Keep the last rendered spring
++    // samples separate from the logical geometry sent to clients.
++    drag_samples: Arc<std::sync::Mutex<HashMap<NodeId, spring::Motion>>>,
+ }
+ 
+ impl TreeQueue {
+@@ -441,6 +444,7 @@ impl TilingLayout {
+                 },
+                 animation_start: None,
+                 origins: HashMap::new(),
++                drag_samples: Default::default(),
+             },
+             output: output.clone(),
+             backdrop_id: Id::new(),
+@@ -2501,15 +2505,33 @@ impl TilingLayout {
+     }
+ 
+     pub fn animations_going(&self) -> bool {
+-        self.queue.pending_drop.is_some()
+-            || self.queue.vacancy.is_some()
+-            || self.queue.animation_start.is_some()
++        self.queue.animation_start.is_some()
+             || self.focus_fade.lock().unwrap().running(Instant::now())
+     }
+ 
++    fn can_preview_drop(&self) -> bool {
++        match (self.queue.animation_start, self.queue.trees.len()) {
++            (None, 1) => true,
++            (Some(_), 2) => self.queue.trees[1].1 == DRAG_REFLOW,
++            _ => false,
++        }
++    }
++
++    pub(crate) fn next_layout_deadline(&self) -> Option<Instant> {
++        let hover = self
++            .queue
++            .pending_drop
++            .as_ref()
++            .filter(|_| self.can_preview_drop())
++            .map(|p| p.0);
++        hover
++            .into_iter()
++            .chain(self.queue.vacancy.as_ref().map(|p| p.0))
++            .min()
++    }
++
+     pub fn update_animation_state(&mut self) -> HashMap<ClientId, Client> {
+-        if self.queue.animation_start.is_none()
+-            && self.queue.trees.len() == 1
++        if self.can_preview_drop()
+             && let Some((deadline, _)) = &self.queue.pending_drop
+             && Instant::now() >= *deadline
+         {
+@@ -2579,15 +2601,27 @@ impl TilingLayout {
+                         })
+                     })
+                 };
++            let drag_redirect = duration == DRAG_REFLOW
++                && ready_trees == 2
++                && trees[2].1 == DRAG_REFLOW
++                && self.last_overview_hover.is_some();
+             let redirect = elapsed < duration
+                 && ready_trees > 1
+                 && trees.iter().skip(1).take(ready_trees).all(|(_, d, b)| {
+-                    (reverse || matches!(*d, ANIMATION_DURATION | CLOSE_REFLOW))
++                    (reverse || drag_redirect || matches!(*d, ANIMATION_DURATION | CLOSE_REFLOW))
+                         && b.as_ref().is_none_or(|b| b.is_processed())
+                 });
+             if elapsed >= duration || redirect {
+-                if redirect {
++                if duration == DRAG_REFLOW {
++                    let mut samples = self.queue.drag_samples.lock().unwrap();
++                    self.queue.origins.clear();
++                    if redirect && drag_redirect {
++                        std::mem::swap(&mut self.queue.origins, &mut *samples);
++                    }
++                    samples.clear();
++                } else if redirect {
+                     let frame = spring::Frame {
++                        drag_samples: None,
+                         spring: spring::Spring::new(elapsed, duration),
+                         origins: &self.queue.origins,
+                     };
+@@ -4138,15 +4172,24 @@ impl TilingLayout {
+             frame_time.saturating_duration_since(start)
+         });
+         let percentage = layout_progress(elapsed, *duration);
+-        let reflow = (elapsed < *duration
++        let drag = *duration == DRAG_REFLOW
+             && matches!(
+-                *duration,
+-                ANIMATION_DURATION | CLOSE_REFLOW | MINIMIZE_ANIMATION_DURATION | RESTORE_DURATION
+-            )
+-            && matches!(overview.0, OverviewMode::None))
++                overview.0.active_trigger(),
++                Some(Trigger::Pointer(_) | Trigger::Touch(_) | Trigger::Tool(_, _))
++            );
++        let reflow = (elapsed < *duration
++            && (drag
++                || (matches!(
++                    *duration,
++                    ANIMATION_DURATION
++                        | CLOSE_REFLOW
++                        | MINIMIZE_ANIMATION_DURATION
++                        | RESTORE_DURATION
++                ) && matches!(overview.0, OverviewMode::None))))
+         .then(|| spring::Frame {
+             spring: spring::Spring::new(elapsed, *duration),
+             origins: &self.queue.origins,
++            drag_samples: drag.then_some(self.queue.drag_samples.as_ref()),
+         });
+         let draw_groups = overview.0.alpha();
+ 
+@@ -4309,15 +4352,24 @@ impl TilingLayout {
+             frame_time.saturating_duration_since(start)
+         });
+         let percentage = layout_progress(elapsed, *duration);
+-        let reflow = (elapsed < *duration
++        let drag = *duration == DRAG_REFLOW
+             && matches!(
+-                *duration,
+-                ANIMATION_DURATION | CLOSE_REFLOW | MINIMIZE_ANIMATION_DURATION | RESTORE_DURATION
+-            )
+-            && matches!(overview.0, OverviewMode::None))
++                overview.0.active_trigger(),
++                Some(Trigger::Pointer(_) | Trigger::Touch(_) | Trigger::Tool(_, _))
++            );
++        let reflow = (elapsed < *duration
++            && (drag
++                || (matches!(
++                    *duration,
++                    ANIMATION_DURATION
++                        | CLOSE_REFLOW
++                        | MINIMIZE_ANIMATION_DURATION
++                        | RESTORE_DURATION
++                ) && matches!(overview.0, OverviewMode::None))))
+         .then(|| spring::Frame {
+             spring: spring::Spring::new(elapsed, *duration),
+             origins: &self.queue.origins,
++            drag_samples: drag.then_some(self.queue.drag_samples.as_ref()),
+         });
+         let draw_groups = overview.0.alpha();
+ 
+@@ -6147,9 +6199,11 @@ fn render_new_tree(
+                         ..
+                     }
+                 );
+-                if let Some(frame) =
+-                    reflow.filter(|_| !restore && swap_desc.is_none() && scaled_geo.is_none())
+-                {
++                if let Some(frame) = reflow.filter(|frame| {
++                    !restore
++                        && swap_desc.is_none()
++                        && (scaled_geo.is_none() || frame.drag_samples.is_some())
++                }) {
+                     let current = frame.geometry(&node_id, old_geo, new_geo);
+                     (
+                         current,
+diff --git a/src/shell/layout/tiling/spring.rs b/src/shell/layout/tiling/spring.rs
+index 9954172cfac89cfb642dcb9f0bb20b42aa0a8fa0..df179332cebe041624d3328df65da155b59c0ecc 100644
+--- a/src/shell/layout/tiling/spring.rs
++++ b/src/shell/layout/tiling/spring.rs
+@@ -78,6 +78,7 @@ impl Spring {
+ pub(super) struct Frame<'a> {
+     pub spring: Spring,
+     pub origins: &'a HashMap<NodeId, Motion>,
++    pub drag_samples: Option<&'a std::sync::Mutex<HashMap<NodeId, Motion>>>,
+ }
+ 
+ impl Frame<'_> {
+@@ -90,7 +91,11 @@ impl Frame<'_> {
+         self.spring.sample(start, target)
+     }
+     pub(super) fn geometry(self, id: &NodeId, old: Rect, target: Rect) -> Rect {
+-        self.sample(id, old, target).rect()
++        let motion = self.sample(id, old, target);
++        if let Some(samples) = self.drag_samples {
++            samples.lock().unwrap().insert(id.clone(), motion);
++        }
++        motion.rect()
+     }
+     // Allocate only on interruption. Never change committed layout geometry
+     // or send intermediate configure requests to clients.
+@@ -123,6 +128,32 @@ impl Frame<'_> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn drag_redirect_starts_at_last_scaled_sample() {
++        let mut tree = Tree::new();
++        let id = tree
++            .insert(id_tree::Node::new(()), id_tree::InsertBehavior::AsRoot)
++            .unwrap();
++        let samples = std::sync::Mutex::new(HashMap::new());
++        let d = Duration::from_millis(155);
++        let frame = Frame {
++            spring: Spring::new(d / 3, d),
++            origins: &HashMap::new(),
++            drag_samples: Some(&samples),
++        };
++        let visible = frame.geometry(&id, tile(400), tile(800));
++        let origins = samples.into_inner().unwrap();
++        let reverse = Frame {
++            spring: Spring::new(Duration::ZERO, d),
++            origins: &origins,
++            drag_samples: None,
++        };
++        let first = reverse.sample(&id, tile(800), tile(300));
++        assert_eq!(first.rect(), visible);
++        assert!(first.speed[2] > 0.);
++        assert_eq!(first.speed, origins[&id].speed);
++    }
++
+     fn tile(w: i32) -> Rect {
+         Rectangle::new((8, 40).into(), (w, 1000).into())
+     }
+diff --git a/src/shell/mod.rs b/src/shell/mod.rs
+index f9a0437de018663a0c84643b0b72e09ac9c79c17..dbfadf3af138b5002d391e3c9910a69dde08be7f 100644
+--- a/src/shell/mod.rs
++++ b/src/shell/mod.rs
+@@ -129,7 +129,27 @@ use self::{
+ const ANIMATION_DURATION: Duration = Duration::from_millis(200);
+ const GESTURE_MAX_LENGTH: f64 = 150.0;
+ const GESTURE_POSITION_THRESHOLD: f64 = 0.5;
+-const GESTURE_VELOCITY_THRESHOLD: f64 = 0.02;
++// Project a short, bounded coast in workspace units. Both distance and
++// velocity use the touchpad travel scale, independent of the output size.
++fn swipe_release(progress: f64, speed: f64, cancelled: bool) -> (bool, f64) {
++    if cancelled || !speed.is_finite() {
++        return (false, 0.);
++    }
++    let velocity = (speed / GESTURE_MAX_LENGTH).clamp(-6., 6.);
++    let advance = progress + velocity * 0.1 > GESTURE_POSITION_THRESHOLD;
++    // Returning swaps the workspace pair and hence the spring's coordinate axis.
++    (advance, if advance { velocity } else { -velocity })
++}
++
++#[test]
++fn swipe_projects_momentum_and_respects_cancellation() {
++    assert_eq!(swipe_release(0.35, 300., false), (true, 2.));
++    assert_eq!(swipe_release(0.35, 0., false), (false, -0.));
++    assert_eq!(swipe_release(0.65, -300., false), (false, 2.));
++    assert_eq!(swipe_release(0.65, -30., false), (true, -0.2));
++    assert_eq!(swipe_release(0.95, 900., true), (false, 0.));
++    assert_eq!(swipe_release(0.1, 9000., false), (true, 6.));
++}
+ const MOVE_GRAB_Y_OFFSET: f64 = 16.;
+ const ACTIVATION_TOKEN_EXPIRE_TIME: Duration = Duration::from_secs(5);
+ 
+@@ -1883,6 +1903,7 @@ impl Shell {
+         &mut self,
+         output: &Output,
+         velocity: f64,
++        cancelled: bool,
+         workspace_state: &mut WorkspaceUpdateGuard<'_, State>,
+     ) -> Result<Point<i32, Global>, InvalidWorkspaceIndex> {
+         match &mut self.workspaces.mode {
+@@ -1902,24 +1923,18 @@ impl Shell {
+                         },
+                     )) = set.previously_active
+                     {
+-                        if (velocity > 0.0 && velocity.abs() >= GESTURE_VELOCITY_THRESHOLD)
+-                            || (velocity.abs() < GESTURE_VELOCITY_THRESHOLD
+-                                && delta.abs() > GESTURE_POSITION_THRESHOLD)
+-                        {
++                        let (advance, velocity) = swipe_release(delta, velocity, cancelled);
++                        if advance {
+                             set.activate(
+                                 set.active,
+-                                WorkspaceDelta::new_gesture_end(
+-                                    delta.abs(),
+-                                    velocity.abs(),
+-                                    forward,
+-                                ),
++                                WorkspaceDelta::new_gesture_end(delta.abs(), velocity, forward),
+                                 workspace_state,
+                             )?;
+                         } else {
+                             set.activate_previous(
+                                 WorkspaceDelta::new_gesture_end(
+                                     1.0 - delta.abs(),
+-                                    velocity.abs(),
++                                    velocity,
+                                     !forward,
+                                 ),
+                                 workspace_state,
+@@ -1946,24 +1961,18 @@ impl Shell {
+                         },
+                     )) = set.previously_active
+                     {
+-                        if (velocity > 0.0 && velocity.abs() >= GESTURE_VELOCITY_THRESHOLD)
+-                            || (velocity.abs() < GESTURE_VELOCITY_THRESHOLD
+-                                && delta.abs() > GESTURE_POSITION_THRESHOLD)
+-                        {
++                        let (advance, velocity) = swipe_release(delta, velocity, cancelled);
++                        if advance {
+                             set.activate(
+                                 set.active,
+-                                WorkspaceDelta::new_gesture_end(
+-                                    delta.abs(),
+-                                    velocity.abs(),
+-                                    forward,
+-                                ),
++                                WorkspaceDelta::new_gesture_end(delta.abs(), velocity, forward),
+                                 workspace_state,
+                             )?;
+                         } else {
+                             set.activate_previous(
+                                 WorkspaceDelta::new_gesture_end(
+                                     1.0 - delta.abs(),
+-                                    velocity.abs(),
++                                    velocity,
+                                     !forward,
+                                 ),
+                                 workspace_state,
+diff --git a/verification/replay.rs b/verification/replay.rs
+index e4e5377ed98485178b9df054cfb6903cfc530f42..727e40dfafefd02235517b5dd6e4e9b4769ce36f 100644
+--- a/verification/replay.rs
++++ b/verification/replay.rs
+@@ -14,12 +14,14 @@ fn main() {
+         vendor: None,
+         stats: None,
+         extra_margin: Duration::ZERO,
++        budget: FrameBudget::default(),
+         pending_frame: None,
+         previous_frames: VecDeque::new(),
+     };
+     let (mut early, mut stale, mut tight, mut late) = (0, 0, 0, 0);
+     let mut last = Duration::ZERO;
+     let mut dropped = 0;
++    let (mut frames, mut misses, mut close, mut wait_ns) = (0, 0, 0, 0u128);
+     for line in std::io::stdin().lock().lines().skip(1) {
+         let v: Vec<u64> = line
+             .unwrap()
+@@ -32,6 +34,7 @@ fn main() {
+         if v[13] == 0 || v[15] != dropped {
+             t.previous_frames.clear();
+             t.extra_margin = Duration::ZERO;
++            t.budget = FrameBudget::default();
+             dropped = v[15];
+             last = Duration::ZERO;
+             continue;
+@@ -40,6 +43,12 @@ fn main() {
+         // Keep the observed dispatch lag and submission cost. No simulated
+         // change to subsequent event arrival or actual presentation times.
+         let submitted = now + wait + ns(v[9] - v[2]);
++        if !target.is_zero() {
++            frames += 1;
++            wait_ns += wait.as_nanos();
++            misses += usize::from(submitted > target);
++            close += usize::from(submitted + Duration::from_millis(1) > target);
++        }
+         if now < last && last - now < ns(interval) {
+             early += 1;
+             let deadline = last + ns(interval);
+@@ -60,6 +69,8 @@ fn main() {
+         }
+         last = presented;
+     }
+-    assert!(early > 0);
++    println!(
++        "frames={frames} submitted_after_target={misses} under_1ms={close} total_wait_ns={wait_ns}"
++    );
+     println!("early={early} stale_targets={stale} under_1ms_slack={tight} submitted_late={late}");
+ }

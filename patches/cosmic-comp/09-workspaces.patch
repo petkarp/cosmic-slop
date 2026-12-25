@@ -1,0 +1,1273 @@
+diff --git a/README.md b/README.md
+index d35bcd344c5662ccf9f64b434e6c13ebb00a4bea..6642092c8c473bb0405edfc83765959523fcdd4e 100644
+--- a/README.md
++++ b/README.md
+@@ -1,6 +1,28 @@
+ # cosmic-comp
+ Compositor for the COSMIC desktop environment
+ 
++## Monitor reconnection
++
++Within a login session, unplugging a monitor moves its workspaces to the
++built-in display when available. Reconnecting the monitor returns those
++workspaces, including their tiled windows and minimized windows. COSMIC
++uses the monitor identity reported by the display and the connector name
++to distinguish matching displays. Without a display identity, reconnect
++on the same port.
++
++- In Global mode, the active row is shared. The compositor realigns the
++  surviving rows on both displays, including gaps left by empty cells.
++- In Output Bound mode, each display keeps its own active workspace.
++- Tile splits retain their proportions across changes in screen size.
++  Dragging a divider while undocked establishes new proportions.
++- Focus returns to the saved window if it is still available in the
++  workspace. Closing a window, minimizing it or moving it away takes
++  precedence. Explicitly moving a workspace resets its monitor history.
++
++This works with live workspaces. It does not relaunch applications after
++logout. Windows pinned across all workspaces use the separate sticky layer
++and stay on the fallback display.
++
+ ## Live animation settings
+ 
+ Copy [the editable example](examples/animations) to
+diff --git a/src/shell/layout/tiling/mod.rs b/src/shell/layout/tiling/mod.rs
+index 85127e5be6b14c26fa88c56b2757d9ec32b2ea14..59e34507a4f0a43684e68c93d581389b6a28e369 100644
+--- a/src/shell/layout/tiling/mod.rs
++++ b/src/shell/layout/tiling/mod.rs
+@@ -278,6 +278,7 @@ pub enum Data {
+     Group {
+         orientation: Orientation,
+         sizes: Vec<i32>,
++        split_basis: Option<Arc<[i32]>>,
+         last_geometry: Rectangle<i32, Local>,
+         alive: Arc<()>,
+         pill_indicator: Option<PillIndicator>,
+@@ -300,10 +301,66 @@ pub enum PlaceholderType {
+     DropZone,
+ }
+ 
++// Keep a lossless reference across display, scale and panel changes. If a
++// divider or membership changed, the current layout becomes the new basis.
++fn rescale_split(sizes: &mut [i32], basis: &mut Option<Arc<[i32]>>, previous: i32, next: i32) {
++    let total: i32 = sizes.iter().sum();
++    if sizes.is_empty() || next <= 0 || total <= 0 {
++        return;
++    }
++    if previous == next {
++        // Preserve the usual odd-pixel remainder on the last child.
++        *sizes.last_mut().unwrap() += next - total;
++        return;
++    }
++    // Round shared edges instead of accumulating rounding error in the last tile.
++    fn project(source: &[i32], length: i32) -> impl Iterator<Item = i32> + '_ {
++        let total: i64 = source.iter().copied().map(i64::from).sum();
++        let mut edge = 0;
++        let mut used = 0;
++        source.iter().map(move |size| {
++            edge += i64::from(*size) * i64::from(length);
++            let end = ((edge + total / 2) / total) as i32;
++            let size = end - used;
++            used = end;
++            size
++        })
++    }
++    if basis
++        .as_ref()
++        .is_none_or(|source| !project(source, previous).eq(sizes.iter().copied()))
++    {
++        *basis = Some(Arc::from(&*sizes));
++    }
++    for (size, projected) in sizes.iter_mut().zip(project(basis.as_ref().unwrap(), next)) {
++        *size = projected;
++    }
++}
++
++#[test]
++fn uneven_dividers_survive_repeated_docking_and_panel_changes() {
++    let original = [1373, 1040, 1411];
++    let mut sizes = original;
++    let mut basis = None;
++    for _ in 0..50 {
++        for (from, to) in [(3824, 1904), (1904, 1241), (1241, 3840), (3840, 3824)] {
++            rescale_split(&mut sizes, &mut basis, from, to);
++            assert_eq!(sizes.iter().sum::<i32>(), to);
++        }
++        assert_eq!(sizes, original);
++    }
++    rescale_split(&mut sizes, &mut basis, 3824, 1904);
++    sizes = [400, 500, 1004];
++    rescale_split(&mut sizes, &mut basis, 1904, 3824);
++    rescale_split(&mut sizes, &mut basis, 3824, 1904);
++    assert_eq!(sizes, [400, 500, 1004]);
++}
++
+ impl Data {
+     fn new_group(orientation: Orientation, geo: Rectangle<i32, Local>) -> Data {
+         Data::Group {
+             orientation,
++            split_basis: None,
+             sizes: vec![
+                 match orientation {
+                     Orientation::Vertical => geo.size.w / 2,
+@@ -421,6 +478,7 @@ impl Data {
+             Data::Group {
+                 orientation,
+                 sizes,
++                split_basis,
+                 last_geometry,
+                 ..
+             } => {
+@@ -433,17 +491,7 @@ impl Data {
+                     Orientation::Vertical => geo.size.w,
+                 };
+ 
+-                sizes.iter_mut().for_each(|len| {
+-                    *len = (((*len as f64) / (previous_length as f64)) * (new_length as f64))
+-                        .round() as i32;
+-                });
+-                let sum: i32 = sizes.iter().sum();
+-
+-                // fix rounding issues
+-                if sum != new_length {
+-                    let diff = new_length - sum;
+-                    *sizes.last_mut().unwrap() += diff;
+-                }
++                rescale_split(sizes, split_basis, previous_length, new_length);
+                 *last_geometry = geo;
+             }
+             Data::Mapped { last_geometry, .. } | Data::Placeholder { last_geometry, .. } => {
+@@ -4864,6 +4912,7 @@ where
+                     sizes,
+                     alive,
+                     pill_indicator,
++                    ..
+                 } => {
+                     let render_active_child = if let Some(focused_id) = focused.as_ref() {
+                         !has_potential_groups
+diff --git a/src/shell/mod.rs b/src/shell/mod.rs
+index 297b5727a30a7d743efc645849d3d74c39e0a4b6..d634d7c953eab900c37364dbb0769fdafe7ed2b0 100644
+--- a/src/shell/mod.rs
++++ b/src/shell/mod.rs
+@@ -101,6 +101,7 @@ pub mod element;
+ pub mod focus;
+ pub mod grabs;
+ pub mod layout;
++mod restore;
+ mod seats;
+ pub(crate) mod transition;
+ mod workspace;
+@@ -1002,7 +1003,22 @@ impl Workspaces {
+             workspace_state.remove_workspace_state(&workspace.handle, WState::Active);
+             workspace_state.move_workspace_to_group(set.group, workspace.handle);
+         }
+-        set.workspaces.extend(moved_workspaces);
++        let seats: Vec<_> = seats.collect();
++        let global = self.mode == WorkspaceMode::Global;
++        let restored = set.restore_slots(moved_workspaces, &seats, global, workspace_state);
++        if global {
++            let index = restored
++                .active
++                .or_else(|| self.sets.values().next().map(|s| s.active))
++                .unwrap_or(set.active);
++            for other in self.sets.values_mut() {
++                other.restore_neighbors(&restored.rows, workspace_state);
++                other.select_restored(index, workspace_state);
++            }
++            set.select_restored(index, workspace_state);
++        } else if let Some(index) = restored.active {
++            set.select_restored(index, workspace_state);
++        }
+         if set.workspaces.is_empty() {
+             set.add_empty_workspace(workspace_state);
+         }
+@@ -1017,6 +1033,15 @@ impl Workspaces {
+         self.sets.insert(output.clone(), set);
+ 
+         for seat in seats {
++            if restored.focused.contains(&seat.id()) {
++                if seat
++                    .get_keyboard()
++                    .is_none_or(|k| k.current_focus().is_none())
++                {
++                    seat.set_active_output(output);
++                }
++                seat.set_focused_output(Some(output));
++            }
+             if !self.sets.contains_key(&seat.active_output()) {
+                 seat.set_active_output(output);
+             }
+@@ -1040,7 +1065,7 @@ impl Workspaces {
+             return;
+         }
+ 
+-        if let Some(set) = self.sets.shift_remove(output) {
++        if let Some(mut set) = self.sets.shift_remove(output) {
+             {
+                 let map = layer_map_for_output(output);
+                 for surface in map.layers() {
+@@ -1057,6 +1082,18 @@ impl Workspaces {
+                 .or_else(|| self.sets.get_index(0).map(|(o, _)| o))
+                 .cloned();
+             if let Some(new_output) = new_output {
++                let seats: Vec<_> = seats.collect();
++                let rows = std::sync::Arc::new(
++                    self.sets
++                        .values()
++                        .filter(|_| self.mode == WorkspaceMode::Global)
++                        .flat_map(|other| other.workspaces.iter().enumerate())
++                        .map(|(i, w)| (w.backdrop_id.clone(), i))
++                        .collect(),
++                );
++                for (i, workspace) in set.workspaces.iter_mut().enumerate() {
++                    workspace.remember_slot(i, set.active, &seats, &rows);
++                }
+                 for seat in seats {
+                     if &seat.active_output() == output {
+                         seat.set_active_output(&new_output);
+diff --git a/src/shell/restore.rs b/src/shell/restore.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe3539dff32c84b8812c8b3ac78ddffad23fa08c
+--- /dev/null
++++ b/src/shell/restore.rs
+@@ -0,0 +1,319 @@
++// SPDX-License-Identifier: GPL-3.0-only
++//! Session-only hotplug state. The live workspace travels with its windows;
++//! never retain a disconnected Output or a client just for restoration.
++use super::*;
++use cosmic_comp_config::workspace::OutputMatch;
++use smithay::backend::renderer::element::Id;
++use smithay::reexports::wayland_server::Resource;
++use std::sync::Arc;
++use wayland_backend::server::ObjectId;
++
++// Workspace protocol handles can be recycled. The unique backdrop ID
++// survives migration and holds no client resources.
++type Rows = Arc<HashMap<Id, usize>>;
++
++#[derive(Default)]
++pub(super) struct Restored {
++    pub active: Option<usize>,
++    pub focused: Vec<usize>,
++    pub rows: Rows,
++}
++
++#[derive(Debug)]
++pub(super) struct ReturnSlot {
++    monitor: OutputMatch,
++    rows: Rows,
++    index: usize,
++    active: usize,
++    focus: Vec<(usize, ObjectId)>,
++    focused_seats: Vec<usize>,
++}
++
++impl Workspace {
++    pub(super) fn remember_slot(
++        &mut self,
++        index: usize,
++        active: usize,
++        seats: &[&Seat<State>],
++        rows: &Rows,
++    ) {
++        let monitor = workspace::output_match_for_output(self.output());
++        self.return_slots.retain(|slot| slot.monitor != monitor);
++        let mut slot = ReturnSlot {
++            monitor,
++            rows: rows.clone(),
++            index,
++            active,
++            focus: Vec::new(),
++            focused_seats: Vec::new(),
++        };
++        for seat in seats {
++            if let Some(surface) = self
++                .focus_stack
++                .get(seat)
++                .last()
++                .and_then(FocusTarget::wl_surface)
++            {
++                slot.focus.push((seat.id(), surface.id()));
++                if index == active && seat.focused_or_active_output() == *self.output() {
++                    slot.focused_seats.push(seat.id());
++                }
++            }
++        }
++        self.return_slots.push(slot);
++    }
++
++    fn take_slot(&mut self, output: &Output) -> Option<ReturnSlot> {
++        let pos = self
++            .return_slots
++            .iter()
++            .position(|s| workspace::output_matches(&s.monitor, output, true))
++            .or_else(|| {
++                self.return_slots
++                    .iter()
++                    .position(|s| workspace::output_matches(&s.monitor, output, false))
++            })?;
++        let slot = self.return_slots.remove(pos);
++        // Returning directly home skips any intermediate fallback displays.
++        self.return_slots.truncate(pos);
++        Some(slot)
++    }
++}
++
++impl WorkspaceSet {
++    pub(super) fn restore_slots(
++        &mut self,
++        moved: Vec<Workspace>,
++        seats: &[&Seat<State>],
++        global: bool,
++        state: &mut WorkspaceUpdateGuard<'_, State>,
++    ) -> Restored {
++        let mut returning: Vec<_> = moved
++            .into_iter()
++            .map(|mut w| {
++                let slot = w.take_slot(&self.output);
++                (slot, w)
++            })
++            .collect();
++        returning.sort_by_key(|(slot, _)| slot.as_ref().map_or(usize::MAX, |s| s.index));
++        let mut restored = Restored::default();
++        for (slot, mut workspace) in returning {
++            if let Some(slot) = slot {
++                // In global mode, an empty cell can have a populated neighbor
++                // on another screen. Preserve that row until global cleanup.
++                while global && self.workspaces.len() < slot.index {
++                    self.add_empty_workspace(state);
++                }
++                if slot.index == slot.active {
++                    restored.active = Some(self.workspaces.len());
++                } else if global && !slot.rows.is_empty() {
++                    // The external cell in the active row may have been empty
++                    // while its laptop counterpart was occupied.
++                    restored.active.get_or_insert(slot.active);
++                }
++                restored.rows = slot.rows;
++                for seat in seats {
++                    let Some((_, id)) = slot.focus.iter().find(|(sid, _)| *sid == seat.id()) else {
++                        continue;
++                    };
++                    // Revalidate membership, liveness and minimized state. A window
++                    // closed or moved during undocked use must never be summoned.
++                    let saved = workspace
++                        .focus_stack
++                        .get(seat)
++                        .iter()
++                        .find(|t| t.wl_surface().is_some_and(|s| s.id() == *id))
++                        .cloned();
++                    if let Some(target) = saved {
++                        workspace.focus_stack.get_mut(seat).append(target);
++                        if slot.focused_seats.contains(&seat.id()) {
++                            restored.focused.push(seat.id());
++                        }
++                    }
++                }
++            }
++            self.workspaces.push(workspace);
++        }
++        restored
++    }
++
++    // A row empty on the laptop alone may have been collected while the
++    // external display was away. Reinsert gaps before surviving neighbors.
++    pub(super) fn restore_neighbors(
++        &mut self,
++        rows: &Rows,
++        state: &mut WorkspaceUpdateGuard<'_, State>,
++    ) {
++        if rows.is_empty() {
++            return;
++        }
++        let mut i = 0;
++        let mut changed = false;
++        while i < self.workspaces.len() {
++            if let Some(&original) = rows.get(&self.workspaces[i].backdrop_id) {
++                while i < original {
++                    self.add_empty_workspace(state);
++                    self.workspaces[i..].rotate_right(1);
++                    if self.active >= i {
++                        self.active += 1;
++                    }
++                    i += 1;
++                    changed = true;
++                }
++            }
++            i += 1;
++        }
++        if changed {
++            self.update_workspace_idxs(state);
++        }
++    }
++
++    // A hotplug changes indices immediately. Never animate from a stale row.
++    pub(super) fn select_restored(
++        &mut self,
++        index: usize,
++        state: &mut WorkspaceUpdateGuard<'_, State>,
++    ) {
++        self.previously_active = None;
++        while self.workspaces.len() <= index {
++            self.add_empty_workspace(state);
++        }
++        if self.active != index {
++            state.remove_workspace_state(&self.workspaces[self.active].handle, WState::Active);
++            self.active = index;
++        }
++        state.add_workspace_state(&self.workspaces[index].handle, WState::Active);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::wayland::protocols::workspace::WorkspaceState;
++    use smithay::{
++        output::{Mode, PhysicalProperties, Subpixel},
++        reexports::wayland_server::Display,
++    };
++
++    fn screen(name: &str, width: i32) -> Output {
++        let o = Output::new(
++            name.to_owned(),
++            PhysicalProperties {
++                size: (300, 200).into(),
++                subpixel: Subpixel::Unknown,
++                make: "Test".into(),
++                model: "Screen".into(),
++                serial_number: "Unknown".into(),
++            },
++        );
++        let mode = Mode {
++            size: (width, 1080).into(),
++            refresh: 60_000,
++        };
++        o.change_current_state(Some(mode), None, None, None);
++        if name.starts_with("DP-") {
++            o.user_data()
++                .insert_if_missing(|| cosmic_comp_config::EdidProduct {
++                    manufacturer: ['T', 'S', 'T'],
++                    product: 10,
++                    serial: Some(23),
++                    manufacture_week: 12,
++                    manufacture_year: 2024,
++                    model_year: None,
++                });
++        }
++        layer_map_for_output(&o).arrange();
++        o
++    }
++
++    fn cycle(mode: WorkspaceMode, gap_on_laptop: bool) {
++        let display = Display::<State>::new().unwrap();
++        let dh = display.handle();
++        let mut protocol = WorkspaceState::<State>::new(&dh, |_| true);
++        let activation = XdgActivationState::new::<State>(&dh);
++        let mut state = protocol.update();
++        let mut spaces = Workspaces {
++            sets: IndexMap::new(),
++            backup_set: None,
++            layout: Default::default(),
++            mode,
++            autotile: true,
++            autotile_behavior: TileBehavior::Global,
++            theme: cosmic::theme::system_preference(),
++            appearance: Default::default(),
++            window_replacement: Default::default(),
++            persisted_workspaces: Vec::new(),
++        };
++        let laptop = screen("eDP-1", 1920);
++        let external = screen("DP-5", 3840);
++        for output in [&laptop, &external] {
++            spaces.add_output(output, std::iter::empty(), &mut state);
++            let set = spaces.sets.get_mut(output).unwrap();
++            while set.workspaces.len() < 3 {
++                set.add_empty_workspace(&mut state);
++            }
++            // Pinned cells exercise the real dynamic workspace migration path
++            // without creating graphical clients in a unit test.
++            set.workspaces[0].pinned = true;
++            set.workspaces[1].pinned =
++                (output == &laptop) != gap_on_laptop || mode == WorkspaceMode::OutputBound;
++            set.workspaces[2].pinned = true;
++            set.select_restored(2, &mut state);
++        }
++        let handles = |set: &WorkspaceSet| {
++            set.workspaces
++                .iter()
++                .filter(|w| w.pinned)
++                .map(|w| w.handle)
++                .collect::<Vec<_>>()
++        };
++        let desk = handles(&spaces.sets[&external]);
++        let local = handles(&spaces.sets[&laptop]);
++        let mut monitor = external;
++        for connector in ["DP-5", "DP-8", "DP-5"] {
++            spaces.remove_output(&monitor, std::iter::empty(), &mut state, &activation);
++            assert_eq!(spaces.sets.len(), 1);
++            let host = spaces.sets.get_mut(&laptop).unwrap();
++            assert!(desk.iter().all(|id| handles(host).contains(id)));
++            host.select_restored(0, &mut state);
++            monitor = screen(connector, 3840);
++            spaces.add_output(&monitor, std::iter::empty(), &mut state);
++            spaces.refresh(&mut state, &activation);
++            let set = &spaces.sets[&monitor];
++            assert_eq!(handles(set), desk);
++            assert_eq!(handles(&spaces.sets[&laptop]), local);
++            assert_eq!(
++                spaces.sets[&laptop].workspaces[2].handle,
++                *local.last().unwrap()
++            );
++            assert_eq!(set.active, 2);
++            assert_eq!(set.workspaces[2].handle, *desk.last().unwrap());
++            assert_eq!(
++                spaces.sets[&laptop].active,
++                if mode == WorkspaceMode::Global { 2 } else { 0 }
++            );
++            for set in spaces.sets.values() {
++                for (i, w) in set.workspaces.iter().enumerate() {
++                    assert_eq!(
++                        state
++                            .workspace_states(&w.handle)
++                            .unwrap()
++                            .contains(WState::Active),
++                        i == set.active
++                    );
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn global_rows_align_after_redocking() {
++        cycle(WorkspaceMode::Global, false);
++        cycle(WorkspaceMode::Global, true);
++    }
++
++    #[test]
++    fn independent_outputs_keep_their_own_active_row() {
++        cycle(WorkspaceMode::OutputBound, false);
++    }
++}
+diff --git a/src/shell/workspace.rs b/src/shell/workspace.rs
+index b15209f4650c2db2e7f061c31c9ccc0da3b0e745..9b73b2b7bb68224bad1563a7789d332073c03559 100644
+--- a/src/shell/workspace.rs
++++ b/src/shell/workspace.rs
+@@ -81,7 +81,7 @@ pub fn random_workspace_id() -> String {
+     format!("{:x}", id)
+ }
+ 
+-fn output_match_for_output(output: &Output) -> OutputMatch {
++pub(super) fn output_match_for_output(output: &Output) -> OutputMatch {
+     OutputMatch {
+         name: output.name(),
+         edid: output.edid().cloned(),
+@@ -90,7 +90,11 @@ fn output_match_for_output(output: &Output) -> OutputMatch {
+ 
+ // If `disambguate` is true, check that edid *and* connector name match.
+ // Otherwise, match only edid (if it exists)
+-fn output_matches(output_match: &OutputMatch, output: &Output, disambiguate: bool) -> bool {
++pub(super) fn output_matches(
++    output_match: &OutputMatch,
++    output: &Output,
++    disambiguate: bool,
++) -> bool {
+     if output_match.edid.as_ref() != output.edid() {
+         false
+     } else if disambiguate || output_match.edid.is_none() {
+@@ -116,6 +120,7 @@ pub struct Workspace {
+     pub focus_stack: FocusStacks,
+     pub image_copy: ImageCopySessions,
+     output_stack: VecDeque<OutputMatch>,
++    pub(super) return_slots: Vec<super::restore::ReturnSlot>,
+     pub(super) backdrop_id: Id,
+     closing: VecDeque<super::transition::Snapshot>,
+     restoring: Option<(CosmicMapped, super::transition::Snapshot)>,
+@@ -407,6 +412,7 @@ impl Workspace {
+             handle,
+             focus_stack: FocusStacks::default(),
+             image_copy: ImageCopySessions::default(),
++            return_slots: Vec::new(),
+             output_stack: {
+                 let mut queue = VecDeque::new();
+                 queue.push_back(output_match);
+@@ -443,6 +449,7 @@ impl Workspace {
+             handle,
+             focus_stack: FocusStacks::default(),
+             image_copy: ImageCopySessions::default(),
++            return_slots: Vec::new(),
+             output_stack: {
+                 let mut queue = VecDeque::new();
+                 queue.push_back(pinned.output.clone());
+@@ -633,6 +640,7 @@ impl Workspace {
+         }
+         if explicit {
+             self.output_stack.clear();
++            self.return_slots.clear();
+         }
+         if let Some(pos) = self
+             .output_stack
+diff --git a/workspace-grid/README.md b/workspace-grid/README.md
+index 14aa22085985f08a1a702169371b2024727fb0e7..bca5a58e1228c1cb8745ab6184a67a3f4d769b58 100644
+--- a/workspace-grid/README.md
++++ b/workspace-grid/README.md
+@@ -22,8 +22,21 @@ in place. A translucent black layer dims the wallpaper by 25%. Hover over
+ a preview to reveal its close button. Desktop slots grow by up to 1.5%
+ on hover, capped at eight pixels to protect neighboring previews.
+ 
+-If coordinates are missing
+-or the slots would be too small to use, it falls back to compact rows.
++If coordinates are missing or the slots would be too small to use, the grid
++falls back to compact rows.
++
++By default, minimized windows are excluded from previews, counts and window
++captures in both views. Restore them from the dock. When a visible tile
++changes size, its preview follows the new layout over 140 ms.
++
++To include minimized windows, set the following file to `true`. Grid reads
++it each time you open the overview. Set it to `false` to hide them again.
++
++```sh
++dir="${XDG_CONFIG_HOME:-$HOME/.config}/cosmic/io.github.petkarp.WorkspaceGrid/v1"
++mkdir -p "$dir"
++echo true > "$dir/show_minimized"
++```
+ 
+ The grid requests window previews for all workspaces while open. It skips
+ the desktop thumbnails used by the single-workspace sidebar. Closing the
+diff --git a/workspace-grid/flight.rs b/workspace-grid/flight.rs
+index 9e7d839a9091b01573894fa2f980faf16720f158..4a32be2cdd8fbfca42c1a14214cacce09ac7e19a 100644
+--- a/workspace-grid/flight.rs
++++ b/workspace-grid/flight.rs
+@@ -11,6 +11,7 @@ pub(crate) const DURATION: Duration = Duration::from_millis(200);
+ pub type Opening = Arc<OnceLock<Instant>>;
+ 
+ pub struct Flight {
++    pub layout_size: Option<cosmic::iced::Size>,
+     pub stationary: bool,
+     pub refresh_mhz: i32,
+     pub start: Rectangle,
+@@ -202,3 +203,51 @@ fn hover_reverses_without_jumping_or_running_at_rest() {
+     assert!(!hover.advance(mid + Duration::from_millis(130)));
+     assert_eq!(hover.value, 0.);
+ }
++
++/// Only animate changed desktop rectangles while the overview is open.
++#[derive(Clone, Debug)]
++pub(crate) struct Reflow {
++    pub from: Rectangle,
++    pub start: Instant,
++}
++
++impl Reflow {
++    const DURATION: Duration = Duration::from_millis(140);
++
++    pub fn finished(&self, now: Instant) -> bool {
++        now.saturating_duration_since(self.start) >= Self::DURATION
++    }
++
++    pub fn sample(&self, target: Rectangle, now: Instant) -> Rectangle {
++        let elapsed = now
++            .saturating_duration_since(self.start)
++            .min(Self::DURATION);
++        bounds(
++            self.from,
++            target,
++            DURATION.mul_f32(elapsed.as_secs_f32() / Self::DURATION.as_secs_f32()),
++        )
++    }
++}
++
++#[test]
++fn restored_tile_reverses_from_visible_size() {
++    let start = Instant::now();
++    let half = Rectangle {
++        width: 800.,
++        height: 450.,
++        ..Default::default()
++    };
++    let full = Rectangle {
++        height: 900.,
++        ..half
++    };
++    let grow = Reflow { from: half, start };
++    let now = start + Duration::from_millis(50);
++    let from = grow.sample(full, now);
++    assert!(half.height < from.height && from.height < full.height);
++    let shrink = Reflow { from, start: now };
++    assert_eq!(shrink.sample(half, now), from);
++    assert_eq!(shrink.sample(half, now + Reflow::DURATION), half);
++    assert!(shrink.finished(now + Reflow::DURATION));
++}
+diff --git a/workspace-grid/grid.rs b/workspace-grid/grid.rs
+index c191a43a96f81a1240f0a32b2dd26023a9b3452c..4cc650b4a03f7a9bb145b17df757d1753b250fe5 100644
+--- a/workspace-grid/grid.rs
++++ b/workspace-grid/grid.rs
+@@ -88,6 +88,7 @@ fn flight_for(
+     start: Option<iced::Rectangle>,
+ ) -> flight::Flight {
+     flight::Flight {
++        layout_size: None,
+         stationary: start.is_none(),
+         start: start.unwrap_or_default(),
+         refresh_mhz,
+@@ -122,7 +123,8 @@ fn card<'a>(
+         .0
+         .iter()
+         .filter(|t| {
+-            t.info.workspace.contains(handle)
++            app.capture_filter.includes_window(&t.info)
++                && t.info.workspace.contains(handle)
+                 && (workspace.outputs.len() == 1 || t.info.output.contains(output))
+         })
+         .collect();
+@@ -136,6 +138,7 @@ fn card<'a>(
+             .filter(|g| g.width > 0 && g.height > 0);
+         position_key(rect.map(|g| (g.x, g.y)))
+     });
++    let now = std::time::Instant::now();
+     let desktop = app
+         .outputs
+         .iter()
+@@ -143,15 +146,7 @@ fn card<'a>(
+         .and_then(|o| {
+             let rects = windows
+                 .iter()
+-                .map(|t| {
+-                    let g = t.info.geometry.get(output)?;
+-                    (g.width > 0 && g.height > 0).then_some(iced::Rectangle {
+-                        x: g.x as f32,
+-                        y: g.y as f32,
+-                        width: g.width as f32,
+-                        height: g.height as f32,
+-                    })
+-                })
++                .map(|t| t.preview_rect(output, now))
+                 .collect::<Option<Vec<_>>>()?;
+             Some((iced::Size::new(o.width as f32, o.height as f32), rects))
+         });
+@@ -172,8 +167,12 @@ fn card<'a>(
+                     width: g.width as f32,
+                     height: g.height as f32,
+                 });
+-            let flight =
+-                (!dragged && t.img.is_some()).then(|| flight_for(app, surface, refresh_mhz, start));
++            let flight = (!dragged && t.img.is_some()).then(|| {
++                let mut flight = flight_for(app, surface, refresh_mhz, start);
++                // Frame delivery and geometry notifications can arrive in either order.
++                flight.layout_size = t.preview_rect(output, now).map(|rect| rect.size());
++                flight
++            });
+             toplevel_previews_entry(t, dragged, true, flight, id, tracker)
+         })
+         .collect();
+diff --git a/workspace-grid/iced.patch b/workspace-grid/iced.patch
+index 997e6a1ac15ae01d29ce2228eac7a18abb0ded1e..cbb53ed9d3f3154ff6dbdad30d66d88074e01703 100644
+--- a/workspace-grid/iced.patch
++++ b/workspace-grid/iced.patch
+@@ -54,7 +54,7 @@ index 5b41e1c5..8c1a2325 100644
+  }
+  
+ diff --git a/winit/src/platform_specific/wayland/subsurface_widget.rs b/winit/src/platform_specific/wayland/subsurface_widget.rs
+-index dbecc52d..4314662c 100644
++index dbecc52d..e14b8825 100644
+ --- a/winit/src/platform_specific/wayland/subsurface_widget.rs
+ +++ b/winit/src/platform_specific/wayland/subsurface_widget.rs
+ @@ -29,6 +29,7 @@ use cctk::sctk::{
+@@ -477,15 +477,25 @@ index dbecc52d..4314662c 100644
+      pub buffer: SubsurfaceBuffer,
+      pub bounds: Rectangle<f32>,
+      pub alpha: f32,
+-@@ -784,6 +1075,7 @@ pub(crate) fn remove_iced_subsurface(surface: &WlSurface) {
++@@ -784,6 +1075,8 @@ pub(crate) fn remove_iced_subsurface(surface: &WlSurface) {
+  
+  #[must_use]
+  pub struct Subsurface {
+++    layout_size: Option<Size>,
+ +    motion: Option<Motion>,
+      buffer: SubsurfaceBuffer,
+      width: Length,
+      height: Length,
+-@@ -848,10 +1140,39 @@ where
++@@ -817,7 +1110,7 @@ where
++             }
++             _ => (self.buffer.width(), self.buffer.height()),
++         };
++-        let buffer_size = Size::new(width as f32, height as f32);
+++        let buffer_size = self.layout_size.unwrap_or(Size::new(width as f32, height as f32));
++
++         // TODO apply transform
++         let raw_size = limits.resolve(self.width, self.height, buffer_size);
++@@ -848,10 +1141,39 @@ where
+          _cursor: mouse::Cursor,
+          _viewport: &Rectangle,
+      ) {
+@@ -525,18 +535,25 @@ index dbecc52d..4314662c 100644
+                  buffer: self.buffer.clone(),
+                  bounds: layout.bounds(),
+                  alpha: self.alpha,
+-@@ -866,6 +1187,7 @@ impl Subsurface {
++@@ -866,6 +1188,8 @@ impl Subsurface {
+      pub fn new(buffer: SubsurfaceBuffer) -> Self {
+          Self {
+              buffer,
+++            layout_size: None,
+ +            motion: None,
+              // Matches defaults of image widget
+              width: Length::Shrink,
+              height: Length::Shrink,
+-@@ -876,6 +1198,11 @@ impl Subsurface {
++@@ -876,6 +1200,17 @@ impl Subsurface {
+          }
+      }
+  
+++    /// Logical geometry can change independently of the capture buffer.
+++    pub fn layout_size(mut self, size: Option<Size>) -> Self {
+++        self.layout_size = size;
+++        self
+++    }
+++
+ +    pub fn motion(mut self, motion: Option<Motion>) -> Self {
+ +        self.motion = motion;
+ +        self
+diff --git a/workspace-grid/overview.patch b/workspace-grid/overview.patch
+index 71071f8ff6164638e8e6af2c6d7d78fef123c6c6..7e33c7bc410d52377f64bde833d34ac58d8a71b6 100644
+--- a/workspace-grid/overview.patch
++++ b/workspace-grid/overview.patch
+@@ -205,21 +205,56 @@ index c4940e7..492ed5a 100644
+ +grid-drop = Pudota ikkuna tähän
+ +grid-empty = Tyhjä työtila
+ diff --git a/src/backend/mod.rs b/src/backend/mod.rs
+-index df83810..7d2ce1f 100644
++index df83810..a0ed9b3 100644
+ --- a/src/backend/mod.rs
+ +++ b/src/backend/mod.rs
+-@@ -36,6 +36,7 @@ pub use mock::{
++@@ -11,6 +11,21 @@ use cosmic::cctk::cosmic_protocols::toplevel_management::v1::client::zcosmic_top
++ use cosmic::cctk::wayland_client::protocol::wl_output;
++ use cosmic::iced::platform_specific::shell::subsurface_widget::SubsurfaceBuffer;
++ use std::collections::HashSet;
+++use cosmic::cctk::cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State;
+++
+++#[test]
+++fn minimized_visibility_follows_state_and_override() {
+++    let mut filter = CaptureFilter::default();
+++    let mut state = HashSet::from([State::Maximized]);
+++    assert!(filter.includes_state(&state));
+++    state.insert(State::Minimized);
+++    assert!(!filter.includes_state(&state));
+++    filter.show_minimized = true;
+++    assert!(filter.includes_state(&state));
+++    filter.show_minimized = false;
+++    state.remove(&State::Minimized);
+++    assert!(filter.includes_state(&state));
+++}
++
++ // Wayland backend using cosmic-comp specific protocols
++ #[cfg(not(feature = "mock-backend"))]
++@@ -36,6 +51,8 @@ pub use mock::{
+  
+  #[derive(Clone, Debug, Default)]
+  pub struct CaptureFilter {
+++    pub show_minimized: bool,
+ +    pub all_workspace_windows: bool,
+      pub workspaces_on_outputs: Vec<wl_output::WlOutput>,
+      pub toplevels_on_workspaces: Vec<ExtWorkspaceHandleV1>,
+  }
+-@@ -51,6 +52,11 @@ impl CaptureFilter {
++@@ -50,7 +67,23 @@ impl CaptureFilter {
++             .any(|o| self.workspaces_on_outputs.contains(o))
+      }
+  
+++    pub fn includes_window(&self, info: &ToplevelInfo) -> bool {
+++        self.includes_state(&info.state)
+++    }
+++
+++    fn includes_state(&self, state: &HashSet<State>) -> bool {
+++        self.show_minimized || !state.contains(&State::Minimized)
+++    }
+++
+      pub fn toplevel_matches(&self, info: &ToplevelInfo) -> bool {
+++        if !self.includes_window(info) {
+++            return false;
+++        }
+ +        // Workspace removal can arrive before the window's new membership.
+ +        // Keep its preview alive across that handoff, even for static windows.
+ +        if self.all_workspace_windows {
+@@ -330,7 +365,7 @@ index b9692e0..82c6d18 100644
+  
+          // Clear `buffer_damage` for front buffer; accumulate for other buffers.
+ diff --git a/src/main.rs b/src/main.rs
+-index 9671265..f54b9bf 100644
++index 9671265..de918c1 100644
+ --- a/src/main.rs
+ +++ b/src/main.rs
+ @@ -64,7 +64,11 @@ struct CosmicWorkspacesConfig {
+@@ -346,7 +381,7 @@ index 9671265..f54b9bf 100644
+  
+  #[derive(Default, Debug, Clone)]
+  pub struct WorkspaceCommands;
+-@@ -87,14 +91,18 @@ impl CosmicFlags for Args {
++@@ -87,14 +91,19 @@ impl CosmicFlags for Args {
+  
+  #[derive(Clone, Debug)]
+  enum Msg {
+@@ -361,19 +396,87 @@ index 9671265..f54b9bf 100644
+      ActivateToplevel(ExtForeignToplevelHandleV1),
+      CloseToplevel(ExtForeignToplevelHandleV1),
+ +    HoverPreview(ExtForeignToplevelHandleV1, bool),
+++    ReflowFrame(ExtForeignToplevelHandleV1, std::time::Instant),
+ +    HoverFrame(ExtForeignToplevelHandleV1, std::time::Instant),
+      StartDrag(DragSurface),
+      DndEnter(DropTarget, f64, f64, Vec<String>),
+      DndLeave(DropTarget),
+-@@ -152,6 +160,7 @@ impl Workspace {
++@@ -132,6 +141,65 @@ struct Workspace {
++     dnd_source_id: iced::id::Id,
++ }
++
+++fn show_minimized() -> bool {
+++    let root = std::env::var_os("XDG_CONFIG_HOME")
+++        .map(std::path::PathBuf::from)
+++        .filter(|path| path.is_absolute())
+++        .or_else(|| {
+++            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config"))
+++        });
+++    root.and_then(|path| {
+++        std::fs::read_to_string(
+++            path.join("cosmic/io.github.petkarp.WorkspaceGrid/v1/show_minimized"),
+++        )
+++        .ok()
+++    })
+++    .is_some_and(|value| value.trim() == "true")
+++}
+++
+++impl Toplevel {
+++    fn retarget(&mut self, info: &backend::ToplevelInfo) -> Option<std::time::Instant> {
+++        let start = std::time::Instant::now();
+++        let mut changed = false;
+++        self.reflow
+++            .retain(|output, _| geometry(info, output).is_some());
+++        for output in info.geometry.keys() {
+++            if let Some(target) = geometry(info, output)
+++                && Some(target) != geometry(&self.info, output)
+++                && let Some(from) = self.preview_rect(output, start)
+++            {
+++                self.reflow
+++                    .insert(output.clone(), view::flight::Reflow { from, start });
+++                changed = true;
+++            }
+++        }
+++        changed.then_some(start)
+++    }
+++
+++    fn preview_rect(
+++        &self,
+++        output: &wl_output::WlOutput,
+++        now: std::time::Instant,
+++    ) -> Option<Rectangle> {
+++        let target = geometry(&self.info, output)?;
+++        Some(
+++            self.reflow
+++                .get(output)
+++                .map_or(target, |motion| motion.sample(target, now)),
+++        )
+++    }
+++}
+++
+++fn geometry(info: &backend::ToplevelInfo, output: &wl_output::WlOutput) -> Option<Rectangle> {
+++    let g = info.geometry.get(output)?;
+++    (g.width > 0 && g.height > 0).then_some(Rectangle {
+++        x: g.x as f32,
+++        y: g.y as f32,
+++        width: g.width as f32,
+++        height: g.height as f32,
+++    })
+++}
+++
++ impl Workspace {
++     fn handle(&self) -> &ExtWorkspaceHandleV1 {
++         &self.info.handle
++@@ -152,6 +220,8 @@ impl Workspace {
+  
+  #[derive(Clone, Debug)]
+  struct Toplevel {
+++    reflow: HashMap<wl_output::WlOutput, view::flight::Reflow>,
+ +    hover: view::flight::Hover,
+      handle: ExtForeignToplevelHandleV1,
+      info: ToplevelInfo,
+      img: Option<backend::CaptureImage>,
+-@@ -161,6 +170,7 @@ struct Toplevel {
++@@ -161,6 +231,7 @@ struct Toplevel {
+  
+  #[derive(Clone)]
+  struct Output {
+@@ -381,7 +484,7 @@ index 9671265..f54b9bf 100644
+      handle: wl_output::WlOutput,
+      name: String,
+      width: i32,
+-@@ -169,6 +179,7 @@ struct Output {
++@@ -169,6 +240,7 @@ struct Output {
+  
+  #[derive(Debug)]
+  struct LayerSurface {
+@@ -389,7 +492,7 @@ index 9671265..f54b9bf 100644
+      output: wl_output::WlOutput,
+      // for transitions, would need windows in more than one workspace? But don't capture all of
+      // them all the time every frame.
+-@@ -200,6 +211,9 @@ struct App {
++@@ -200,6 +272,9 @@ struct App {
+          Vec<zcosmic_toplevel_manager_v1::ZcosmicToplelevelManagementCapabilitiesV1>,
+      conn: Option<Connection>,
+      visible: bool,
+@@ -399,7 +502,7 @@ index 9671265..f54b9bf 100644
+      wayland_cmd_sender: Option<calloop::channel::Sender<backend::Cmd>>,
+      drag_surface: Option<(DragSurface, Size)>,
+      conf: Conf,
+-@@ -249,6 +263,7 @@ impl App {
++@@ -249,6 +324,7 @@ impl App {
+          self.layer_surfaces.insert(
+              id,
+              LayerSurface {
+@@ -407,7 +510,7 @@ index 9671265..f54b9bf 100644
+                  output: output.clone(),
+              },
+          );
+-@@ -286,16 +301,22 @@ impl App {
++@@ -286,16 +362,23 @@ impl App {
+      }
+  
+      fn toggle(&mut self) -> Task<cosmic::Action<Msg>> {
+@@ -429,10 +532,11 @@ index 9671265..f54b9bf 100644
+          if !self.visible {
+              self.visible = true;
+ +            self.grid = true;
+++            self.capture_filter.show_minimized = show_minimized();
+              let outputs = self.outputs.clone();
+              let cmd = Task::batch(
+                  outputs
+-@@ -317,6 +338,26 @@ impl App {
++@@ -317,6 +400,26 @@ impl App {
+          }
+      }
+  
+@@ -459,22 +563,29 @@ index 9671265..f54b9bf 100644
+      // Close all shell surfaces
+      fn hide(&mut self) -> Task<cosmic::Action<Msg>> {
+          if let Some(interface) = self.dbus_interface.clone() {
+-@@ -352,7 +393,12 @@ impl App {
++@@ -352,7 +455,13 @@ impl App {
+          }
+          self.action_on_typing_activated = false;
+  
+ +        self.closing = None;
+          self.visible = false;
+ +        for t in &mut self.toplevels.0 {
+++            t.reflow.clear();
+ +            t.hover = Default::default();
+ +        }
+ +        self.drop_target = None;
+          self.update_capture_filter();
+  
+          let end_dnd_task = if self.drag_surface.take().is_some() {
+-@@ -380,8 +426,13 @@ impl App {
++@@ -378,10 +487,18 @@ impl App {
++     }
++
+      fn update_capture_filter(&mut self) {
+-         let mut capture_filter = backend::CaptureFilter::default();
++-        let mut capture_filter = backend::CaptureFilter::default();
+++        let mut capture_filter = backend::CaptureFilter {
+++            show_minimized: self.capture_filter.show_minimized,
+++            ..Default::default()
+++        };
+          if self.visible {
+ -            capture_filter.workspaces_on_outputs =
+ -                self.outputs.iter().map(|x| x.handle.clone()).collect();
+@@ -488,7 +599,7 @@ index 9671265..f54b9bf 100644
+              capture_filter.toplevels_on_workspaces = self
+                  .workspaces
+                  .0
+-@@ -461,6 +512,9 @@ impl App {
++@@ -461,6 +578,9 @@ impl App {
+          &mut self,
+          workspace_handle: ObjectId,
+      ) -> Option<Task<cosmic::Action<Msg>>> {
+@@ -498,7 +609,7 @@ index 9671265..f54b9bf 100644
+          if let Some((cur_window, _)) = self.layer_surfaces.iter().find(|(_, layer_surface)| {
+              self.workspaces
+                  .for_output(&layer_surface.output)
+-@@ -528,14 +582,16 @@ impl Application for App {
++@@ -528,14 +648,16 @@ impl Application for App {
+      type Message = Msg;
+      type Executor = cosmic::SingleThreadExecutor;
+      type Flags = Args;
+@@ -517,7 +628,7 @@ index 9671265..f54b9bf 100644
+                  scroll: DiscreteScrollState::default().rate_limit(Some(SCROLL_RATE_LIMIT)),
+                  ..Default::default()
+              },
+-@@ -546,7 +602,59 @@ impl Application for App {
++@@ -546,7 +668,75 @@ impl Application for App {
+  
+      fn update(&mut self, message: Msg) -> Task<cosmic::Action<Msg>> {
+          match message {
+@@ -531,6 +642,22 @@ index 9671265..f54b9bf 100644
+ +                    return Task::done(cosmic::Action::App(Msg::HoverFrame(handle, now)));
+ +                }
+ +            }
+++            Msg::ReflowFrame(handle, start) => {
+++                if self.visible && self.grid && self.closing.is_none()
+++                    && let Some(t) = self.toplevels.for_handle_mut(&handle)
+++                {
+++                    let now = std::time::Instant::now();
+++                    t.reflow.retain(|_, motion| !motion.finished(now));
+++                    if t.reflow.values().any(|motion| motion.start == start) {
+++                        let refresh = self.outputs.iter().filter(|o| t.reflow.contains_key(&o.handle))
+++                            .map(|o| o.refresh_mhz).max().unwrap_or_default();
+++                        return Task::perform(async move {
+++                            async_io::Timer::after(view::flight::frame_period(refresh)).await;
+++                            Msg::ReflowFrame(handle, start)
+++                        }, cosmic::Action::App);
+++                    }
+++                }
+++            }
+ +            Msg::HoverFrame(handle, start) => {
+ +                if self.visible && self.grid && self.closing.is_none()
+ +                    && let Some(t) = self.toplevels.for_handle_mut(&handle)
+@@ -577,7 +704,7 @@ index 9671265..f54b9bf 100644
+                  RectangleUpdate::Rectangle(r) => {
+                      self.rects.insert(r.0.clone(), r.1);
+                      if self.visible {
+-@@ -568,6 +676,7 @@ impl Application for App {
++@@ -568,6 +758,7 @@ impl Application for App {
+                  }
+              },
+              Msg::SourceFinished => {
+@@ -585,7 +712,7 @@ index 9671265..f54b9bf 100644
+                  self.drag_surface = None;
+              }
+              Msg::WaylandEvent(evt) => match evt {
+-@@ -585,6 +694,7 @@ impl Application for App {
++@@ -585,6 +776,7 @@ impl Application for App {
+                                  (info.logical_size, info.name)
+                              {
+                                  self.outputs.push(Output {
+@@ -593,7 +720,7 @@ index 9671265..f54b9bf 100644
+                                      handle: output.clone(),
+                                      name: name.clone(),
+                                      width,
+-@@ -600,6 +710,9 @@ impl Application for App {
++@@ -600,6 +792,9 @@ impl Application for App {
+                              if let Some(output) =
+                                  self.outputs.iter_mut().find(|x| x.handle == output)
+                              {
+@@ -603,15 +730,16 @@ index 9671265..f54b9bf 100644
+                                  if let Some((width, height)) = info.logical_size {
+                                      output.width = width;
+                                      output.height = height;
+-@@ -676,6 +789,7 @@ impl Application for App {
++@@ -676,6 +871,8 @@ impl Application for App {
+                          )
+                          .map(cosmic::Action::App);
+                          self.toplevels.0.push(Toplevel {
+++                            reflow: Default::default(),
+ +                            hover: Default::default(),
+                              icon: None,
+                              handle,
+                              info,
+-@@ -684,7 +798,7 @@ impl Application for App {
++@@ -684,7 +881,7 @@ impl Application for App {
+                          });
+                          // Close workspaces view if a window spawns while open
+                          #[cfg(not(feature = "mock-backend"))]
+@@ -620,7 +748,32 @@ index 9671265..f54b9bf 100644
+                              return Task::batch([icon_task, self.hide()]);
+                          }
+                          return icon_task;
+-@@ -791,16 +905,19 @@ impl Application for App {
++@@ -712,6 +909,24 @@ impl Application for App {
++                             {
++                                 toplevel.pending_move = None;
++                             }
+++                            let included = self.capture_filter.includes_window(&info);
+++                            if !included && self.capture_filter.includes_window(&toplevel.info) {
+++                                toplevel.img = None;
+++                                toplevel.hover = Default::default();
+++                                self.rects.retain(|id, _| id.toplevel_id.as_ref() != Some(&handle.id()));
+++                                self.sub_ctr += 1;
+++                            }
+++                            if self.visible && self.grid && self.closing.is_none() && included
+++                                && self.capture_filter.includes_window(&toplevel.info)
+++                                && toplevel.info.workspace == info.workspace
+++                            {
+++                                if let Some(start) = toplevel.retarget(&info) {
+++                                    let frame = Msg::ReflowFrame(handle.clone(), start);
+++                                    tasks.push(Task::done(cosmic::Action::App(frame)));
+++                                }
+++                            } else {
+++                                toplevel.reflow.clear();
+++                            }
++                             toplevel.info = info;
++
++                             tasks.push(task);
++@@ -791,16 +1006,19 @@ impl Application for App {
+                  }
+              }
+              Msg::Close => {
+@@ -642,7 +795,7 @@ index 9671265..f54b9bf 100644
+                  if let Some(value) = self.update_active_workspace(workspace_handle.id()) {
+                      return value;
+                  }
+-@@ -1020,7 +1137,7 @@ impl Application for App {
++@@ -1020,7 +1238,7 @@ impl Application for App {
+              Msg::DBus(evt) => {
+                  return match evt {
+                      dbus::Event::Show => self.show(),
+@@ -651,7 +804,7 @@ index 9671265..f54b9bf 100644
+                  };
+              }
+              Msg::PanelContainerEntries(entries) => {
+-@@ -1083,6 +1200,11 @@ impl Application for App {
++@@ -1083,6 +1301,11 @@ impl Application for App {
+                      None
+                  }
+              }
+@@ -664,7 +817,7 @@ index 9671265..f54b9bf 100644
+                  key: Key::Named(Named::Escape),
+                  ..
+ diff --git a/src/view/mod.rs b/src/view/mod.rs
+-index ae2b727..9250edc 100644
++index ae2b727..b281b50 100644
+ --- a/src/view/mod.rs
+ +++ b/src/view/mod.rs
+ @@ -67,12 +67,19 @@ where
+@@ -687,6 +840,15 @@ index ae2b727..9250edc 100644
+      let mut drag_toplevel = None;
+      let mut drag_workspace = None;
+      match &app.drag_surface {
++@@ -105,7 +112,7 @@ pub(crate) fn layer_surface<'a>(
++     );
++     let toplevels = toplevel_previews(
++         app.toplevels.0.iter().filter(|i| {
++-            if !i.info.output.contains(&surface.output) {
+++            if !app.capture_filter.includes_window(&i.info) || !i.info.output.contains(&surface.output) {
++                 return false;
++             }
++
+ @@ -263,21 +270,21 @@ fn workspace_item(
+          if effective_width > effective_height {
+              (
+@@ -856,10 +1018,11 @@ index ae2b727..9250edc 100644
+      if let Some(image) = image {
+          #[cfg(feature = "no-subsurfaces")]
+          {
+-@@ -679,8 +721,12 @@ fn capture_image(image: Option<&CaptureImage>, alpha: f32) -> cosmic::Element<'s
++@@ -679,8 +721,13 @@ fn capture_image(image: Option<&CaptureImage>, alpha: f32) -> cosmic::Element<'s
+          #[cfg(not(feature = "no-subsurfaces"))]
+          {
+              Subsurface::new(image.wl_buffer.clone())
+++                .layout_size(flight.as_ref().and_then(|f| f.layout_size))
+ +                // Native previews must sit below the parent for iced
+ +                // controls to paint over their pixels.
+ +                .z(if overlay { -1 } else { 0 })

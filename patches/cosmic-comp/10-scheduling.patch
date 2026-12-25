@@ -1,0 +1,1748 @@
+diff --git a/README.md b/README.md
+index 6642092c8c473bb0405edfc83765959523fcdd4e..80a5a9852b9d888cce5706d93a532610a08b14e6 100644
+--- a/README.md
++++ b/README.md
+@@ -50,7 +50,9 @@ For example, to speed up opening and switch to a simpler minimize effect, use
+   to wait for the client before moving the divider.
+ - `reduce_motion` sets the configurable durations to 1 ms.
+   `battery_saver` manually caps them at 120 ms. Both select Scale and
+-  leave the system power profile unchanged.
++  leave the system power profile unchanged. By default, `auto_battery_saver`
++  applies the same cap and Scale while UPower reports battery use. Set it
++  to `false` for manual control. Plugging in preserves manual settings.
+ - The separate [window replacement](#tiled-window-replacement) setting
+   controls the delay before a closing tile starts to expand its neighbors.
+ 
+diff --git a/cosmic-comp-config/src/lib.rs b/cosmic-comp-config/src/lib.rs
+index f0598f38cd2095f024c571dbef791800255756ce..5841f0cfee3b1800402a518c91d428b9beeea746 100644
+--- a/cosmic-comp-config/src/lib.rs
++++ b/cosmic-comp-config/src/lib.rs
+@@ -527,6 +527,7 @@ pub struct Animations {
+     pub minimize_style: MinimizeStyle,
+     pub reduce_motion: bool,
+     pub battery_saver: bool,
++    pub auto_battery_saver: bool,
+     pub live_resize: bool,
+ }
+ 
+@@ -561,6 +562,7 @@ impl Default for Animations {
+             minimize_style: MinimizeStyle::Genie,
+             reduce_motion: false,
+             battery_saver: false,
++            auto_battery_saver: true,
+             live_resize: true,
+         }
+     }
+diff --git a/examples/animations b/examples/animations
+index aa3f8f701ec5fce39c36025dd452fcdf7adb827b..2c35f75cc43fe4bf1f3a0fca4f5f814709f6d93e 100644
+--- a/examples/animations
++++ b/examples/animations
+@@ -15,5 +15,6 @@
+     focus_ms: 100,
+     live_resize: true, // Follow divider while waiting for client redraws
+     reduce_motion: false, // Minimal duration and Scale
++    auto_battery_saver: true, // Follow UPower when unplugged
+     battery_saver: false, // Manual 120 ms cap and Scale
+ )
+diff --git a/performance-dashboard/README.md b/performance-dashboard/README.md
+index 6746e6c2a75dd341d78cd382101c9d9757f0a844..6a200f7c66e2adc526955181842ca6896913a347 100644
+--- a/performance-dashboard/README.md
++++ b/performance-dashboard/README.md
+@@ -26,7 +26,9 @@ energy reader. There is no background service or telemetry upload.
+   codec cycles across visible clients belonging to your user, deduplicated
+   by DRM client. Clients are rediscovered every ten seconds. These values
+   can omit work from inaccessible clients and combine multiple engines.
+-  Codec activity includes both encoding and decoding.
++  The compositor percentage is the subset of render activity attributed to
++  `cosmic-comp` by process name. It is included in the total. The CSV column
++  is `compositor_gpu_pct`. Codec activity includes both encoding and decoding.
+ - Camera input shows the negotiated format of the first active PipeWire
+   V4L2 source, checked about every five seconds. No camera frames or audio
+   are opened. Actual resolution sent to other callers may differ.
+@@ -46,8 +48,9 @@ counter, camera and energy-reader tests.
+ 
+ ## Battery recording
+ 
+-When the display probe is off, **Check FPS for 15 s** runs a short test,
+-stops requesting frames and shows each display’s mean reported FPS. Use
++The display probe starts off on both AC and battery. **Check FPS for 15 s** runs a short test,
++stops requesting frames and shows each display’s mean reported FPS,
++total late intervals and worst frame interval. Use
+ the switch for continuous monitoring. Switching off ends a check early.
+ 
+ The display probe pauses on battery by default. You can manually enable it
+@@ -62,6 +65,13 @@ to finish. Battery discharge uses BAT0 directly and requires no authentication.
+ Optional Intel readings appear in separate columns. The three power readings
+ overlap and should never be summed.
+ 
++With **Enable watts** active, the CSV includes separate `package_J` and
++`platform_J` totals. Each sums complete Intel counter intervals inside the
++recording, excluding missing or invalid readings. The corresponding
++`package_s` and `platform_s` columns give the time covered. A blank
++energy value means no complete reading is available. The live summary
++prefers battery discharge when available, then platform, then package.
++
+ Battery joules integrate successive discharge power readings using elapsed
+ time and the trapezoidal rule. The average covers valid discharge intervals
+ only. Gaps over three seconds, unavailable readings and AC transitions are
+diff --git a/performance-dashboard/dashboard.py b/performance-dashboard/dashboard.py
+index 4af0aab8fc098feb8ecbfb642151fe65620f754b..ed631d15a1e6ad581bda1523692527b774f2ab8e 100644
+--- a/performance-dashboard/dashboard.py
++++ b/performance-dashboard/dashboard.py
+@@ -8,7 +8,7 @@ import time
+ import gi
+ gi.require_version('Gtk', '4.0')
+ from gi.repository import Gio, GLib, Gtk, Gdk, Pango
+-from metrics import Sensors, camera
++from metrics import Sensors, camera, pacing_summary
+ from power import READER
+ from energy import battery, Recording
+ 
+@@ -120,7 +120,7 @@ class Dashboard(Gtk.Application):
+         self.next_camera = 0
+         self.recording = None
+         self.on_battery = battery()['status'] == 'Discharging'
+-        self.ac_probe = True
++        self.ac_probe = False
+         self.probe_timer = None
+         self.probe_samples = {}
+ 
+@@ -141,7 +141,7 @@ class Dashboard(Gtk.Application):
+         for side in ('top','bottom','start','end'):
+             getattr(outer,'set_margin_'+side)(16)
+         self.win.set_child(outer)
+-        self.switch = Gtk.Switch(active=not self.on_battery, valign=Gtk.Align.CENTER)
++        self.switch = Gtk.Switch(active=False, valign=Gtk.Align.CENTER)
+         self.switch.set_tooltip_text('A one-pixel surface on each output requests continuous frames. Switch off to measure idle power.')
+         self.switch.connect('notify::active', self.toggle)
+         self.burst = Gtk.Button(label='Check FPS for 15 s')
+@@ -154,6 +154,7 @@ class Dashboard(Gtk.Application):
+         self.outputs.set_homogeneous(True)
+         outer.append(self.outputs)
+         self.waiting = label('Waiting for Wayland presentation feedback…')
++        self.waiting.set_wrap(True)
+         self.outputs.append(self.waiting)
+         self.cpu = Tile('CPU load',BLUE,100)
+         self.temp = Tile('Package temperature',GOLD,100)
+@@ -215,10 +216,7 @@ class Dashboard(Gtk.Application):
+     def finish_check(self):
+         self.probe_timer = None
+         self.switch.set_active(False)
+-        results = [f'{name}  {sum(values)/len(values):.1f} fps'
+-                   for name, values in self.probe_samples.items()]
+-        self.waiting.set_text('Probe off  ·  Last check  ·  ' +
+-                              ('  /  '.join(results) or 'No samples'))
++        self.waiting.set_text('Probe off  ·  Last check\n' + pacing_summary(self.probe_samples))
+         return GLib.SOURCE_REMOVE
+ 
+     def cancel_check(self):
+@@ -253,7 +251,7 @@ class Dashboard(Gtk.Application):
+             self.power_state = 'Waiting for authorization'
+             button.set_label('Cancel')
+             self.spawn('watts',['pkexec','--disable-internal-agent','/usr/bin/python3',
+-                                '-I','-S','-u','-c',READER])
++                                '-I','-S','-u','-c',READER,'--energy'])
+ 
+     def spawn(self, key, command):
+         try:
+@@ -276,13 +274,15 @@ class Dashboard(Gtk.Application):
+             return
+         fields = line.split()
+         if key == 'watts':
+-            self.readings['watts'] = (time.monotonic(),[None if v=='-' else float(v) for v in fields])
++            self.readings['watts'] = (time.monotonic(),[None if v=='-' else float(v) for v in fields[:2]])
++            if self.recording and len(fields) == 5:
++                self.recording.add_counters(float(fields[2]), fields[3], fields[4])
+             self.power_state = 'Intel RAPL'
+             self.button.set_label('Disable watts')
+         else:
+             name, fps, late, worst, hz = fields
+             if self.probe_timer is not None:
+-                self.probe_samples.setdefault(name, []).append(float(fps))
++                self.probe_samples.setdefault(name, []).append((float(fps), int(late), float(worst)))
+             self.readings[name] = time.monotonic(),(float(fps),int(late),float(worst),float(hz))
+             if name not in self.displays:
+                 self.waiting.set_visible(False)
+@@ -367,8 +367,11 @@ class Dashboard(Gtk.Application):
+         if now-stamp>3:
+             watts=psys=None
+         self.power.set(watts,fmt(watts,' W',1),self.power_state)
+-        self.gpu.set(m['gpu'],fmt(m['gpu'],'%',1),fmt(m['gpu_clock'],' MHz')+
+-                     ('  ·  throttled' if m['gpu_throttle'] else '  ·  Intel Xe'),bool(m['gpu_throttle']))
++        detail = 'Compositor ' + fmt(m.get('compositor_gpu'), '%', 1)
++        if m['gpu_throttle']:
++            detail += '  ·  throttled'
++        self.gpu.set(m['gpu'],fmt(m['gpu'],'%',1),fmt(m['gpu_clock'],' MHz') +
++                     '  ·  ' + detail, bool(m['gpu_throttle']))
+         if cam is not None:
+             self.fields['Camera input'].set_text(cam)
+         self.fields['Platform power'].set_text(fmt(psys,' W',1))
+@@ -377,13 +380,10 @@ class Dashboard(Gtk.Application):
+             try:
+                 session.append(stamp_boot, bat, package_W=watts, platform_W=psys,
+                                cpu_pct=m['cpu'], gpu_pct=m['gpu'], video_pct=m['video'],
++                               compositor_gpu_pct=m.get('compositor_gpu'),
+                                temp_C=m['temp'], fan_rpm=m['fan'], throttle_events=m['throttle'],
+                                probe=self.switch.get_active())
+-                if session.seconds:
+-                    self.summary.set_text(f'Battery  ·  {session.joules:.0f} J  ·  '
+-                        f'{session.joules/3600:.3f} Wh  ·  {session.joules/session.seconds:.2f} W avg')
+-                else:
+-                    self.summary.set_text('Recording  ·  waiting for discharge samples')
++                self.summary.set_text(session.summary())
+             except OSError as error:
+                 self.record_click(self.record_button)
+                 self.summary.set_text(f'CSV error  ·  {error.strerror}')
+diff --git a/performance-dashboard/energy.py b/performance-dashboard/energy.py
+index 188b1eaf3b9c6ba194be82264579e6b97b0c0207..29698141bed80257b25223dfb86f0d1c724c1727 100644
+--- a/performance-dashboard/energy.py
++++ b/performance-dashboard/energy.py
+@@ -3,6 +3,7 @@
+ import csv
+ import os
+ import tempfile
++import time
+ from datetime import datetime
+ from pathlib import Path
+ from metrics import read
+@@ -32,6 +33,34 @@ class Recording:
+         self.last = None
+         self.joules = self.seconds = 0.0
+ 
++        # Counter intervals use CLOCK_MONOTONIC, independently of BAT0.
++        self.start = time.monotonic()
++        self.counters = {}
++
++    def add_counters(self, end, package, platform):
++        for name, interval in [('package', package), ('platform', platform)]:
++            if interval == '-':
++                continue
++            start, delta = interval.split(',')
++            start = float(start)
++            last, seconds, microjoules = self.counters.get(name, (self.start, 0., 0))
++            # Only include complete intervals inside this recording. Never
++            # integrate stale readings again when the UI refreshes.
++            if start >= last and 0 < end - start < 4:
++                self.counters[name] = end, seconds + (end - start), microjoules + int(delta)
++
++    def summary(self):
++        if self.seconds and (not self.counters or (self.last and self.last[1] is not None)):
++            name, joules, seconds = 'Battery', self.joules, self.seconds
++        elif self.counters:
++            key = 'platform' if 'platform' in self.counters else 'package'
++            _, seconds, microjoules = self.counters[key]
++            name, joules = key.title(), microjoules / 1e6
++        else:
++            return 'Recording  ·  waiting for energy samples'
++        return (f'{name}  ·  {joules:.0f} J  ·  {joules/3600:.3f} Wh  ·  '
++                f'{joules/seconds:.2f} W avg')
++
+     def append(self, now, sample, **metrics):
+         power = sample['battery_W']
+         if self.last:
+@@ -44,6 +73,10 @@ class Recording:
+         row = dict(local_time=datetime.now().astimezone().isoformat(), **sample,
+                    discharge_s=round(self.seconds, 3), battery_J=round(self.joules, 3),
+                    battery_Wh=round(self.joules/3600, 6), **metrics)
++        for name in ('package', 'platform'):
++            counter = self.counters.get(name)
++            row[name + '_s'] = round(counter[1], 3) if counter else None
++            row[name + '_J'] = counter[2] / 1e6 if counter else None
+         if self.writer is None:
+             self.writer = csv.DictWriter(self.file, fieldnames=row)
+             self.writer.writeheader()
+diff --git a/performance-dashboard/metrics.py b/performance-dashboard/metrics.py
+index fc815956fcec69438d74d3bf2373d4c0abea1a49..27a1258b51c996c809a5b26ad9f223ac4d9fe5ad 100644
+--- a/performance-dashboard/metrics.py
++++ b/performance-dashboard/metrics.py
+@@ -81,6 +81,18 @@ def gpu_files():
+     return clients
+ 
+ 
++def compositor_clients(files):
++    """Select COSMIC render clients during discovery, outside the sampling loop."""
++    clients = set()
++    for key, path in files.items():
++        try:
++            if (path.parents[1] / 'comm').read_text().strip() == 'cosmic-comp':
++                clients.add(key)
++        except OSError:
++            continue
++    return clients
++
++
+ def cycles(files):
+     result = {}
+     for key, path in files.items():
+@@ -117,6 +129,7 @@ class Sensors:
+         self.previous = throttle_totals(self.paths)
+         self.total, self.idle = ticks()
+         self.files = {}
++        self.compositor = set()
+         self.last = {}
+         self.refresh = 0
+ 
+@@ -124,8 +137,10 @@ class Sensors:
+         now = time.monotonic()
+         if now >= self.refresh:
+             self.files = gpu_files()
++            self.compositor = compositor_clients(self.files)
+             self.refresh = now + (30 if on_battery else 10)
+         gpu = cycles(self.files)
++        comp = {key: value for key, value in gpu.items() if key[0] in self.compositor}
+         counts = throttle_totals(self.paths)
+         total, idle = ticks()
+         cpu = 100 * (1 - (idle - self.idle) / max(total - self.total, 1))
+@@ -135,8 +150,19 @@ class Sensors:
+                       temp=temp / 1000 if temp is not None else None,
+                       throttle=throttle_delta(self.previous, counts),
+                       gpu=utilization(self.last, gpu, 'rcs'),
++                      compositor_gpu=utilization(self.last, comp, 'rcs'),
+                       video=utilization(self.last, gpu, 'vcs'),
+                       gpu_clock=read(self.gt / 'act_freq'),
+                       gpu_throttle=read(self.gt / 'throttle/status'))
+         self.previous, self.total, self.idle, self.last = counts, total, idle, gpu
+         return result
++
++
++def pacing_summary(samples):
++    lines = []
++    for name, reports in samples.items():
++        if reports:
++            fps, late, worst = zip(*reports)
++            lines.append(f'{name}  {sum(fps)/len(fps):.1f} fps  ·  '
++                         f'{sum(late)} late  ·  {max(worst):.1f} ms worst')
++    return '\n'.join(lines) or 'No samples'
+diff --git a/performance-dashboard/power.py b/performance-dashboard/power.py
+index cc1cc3a80f3f4b28d9e99a5e25ce6b6d37a4c883..b8ee3220c4b353d8b4c758f4ed1a435fe9f6ed8c 100644
+--- a/performance-dashboard/power.py
++++ b/performance-dashboard/power.py
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-3.0-only
+ """Run only this fixed reader under polkit, never the UI or a user-supplied path."""
+ READER = r'''
+-import os, pwd, select, time
++import os, pwd, select, sys, time
+ uid = int(os.environ['PKEXEC_UID'])
+ gid = pwd.getpwuid(uid).pw_gid
+ sensors = []
+@@ -24,6 +24,7 @@ last = {}
+ while not select.select([0], [], [], 0)[0]:
+     now = time.monotonic()
+     watts = ['-', '-']
++    intervals = ['-', '-']
+     for number, fd, maximum in sensors:
+         try:
+             energy = int(os.pread(fd, 64, 0))
+@@ -33,10 +34,14 @@ while not select.select([0], [], [], 0)[0]:
+                 power = diff / 1e6 / (now - start)
+                 if 0 < power < 500 and now-start < 4:
+                     watts[number] = '%.3f' % power
++                    intervals[number] = f'{start},{diff}'
+             last[number] = (energy, now)
+         except (OSError, ValueError):
+             last.pop(number, None)
+-    print(*watts, flush=True)
++    if sys.argv[1:] == ['--energy']:
++        print(*watts, now, *intervals, flush=True)
++    else:
++        print(*watts, flush=True)
+     if select.select([0], [], [], 1)[0]:
+         break
+ '''
+diff --git a/performance-dashboard/test_metrics.py b/performance-dashboard/test_metrics.py
+index bd8517df158ffd888f9cba74eeaf9154f0bbc036..4c84cdda97497c64c7c78cf9e0752547e6ac68fb 100644
+--- a/performance-dashboard/test_metrics.py
++++ b/performance-dashboard/test_metrics.py
+@@ -5,15 +5,34 @@ import tempfile
+ import unittest
+ from pathlib import Path
+ from unittest.mock import patch
+-from metrics import camera, utilization, throttle_delta
++from metrics import camera, utilization, throttle_delta, pacing_summary
+ from power import READER
+ 
+ 
+ class Tests(unittest.TestCase):
++    def test_pacing_summary(self):
++        self.assertEqual(pacing_summary({}), 'No samples')
++        samples = {'DP': [(60, 0, 16.7), (58, 2, 33.3)], 'eDP': [(100, 0, 10)]}
++        self.assertEqual(pacing_summary(samples),
++                         'DP  59.0 fps  ·  2 late  ·  33.3 ms worst\n'
++                         'eDP  100.0 fps  ·  0 late  ·  10.0 ms worst')
++
+     def test_overlapping_notifications(self):
+         self.assertEqual(throttle_delta({0: 10, 1: 20}, {0: 12, 1: 22}), 2)
+         self.assertIsNone(throttle_delta({0: 10}, {0: 2}))
+ 
++    def test_compositor_clients(self):
++        from metrics import compositor_clients
++        with tempfile.TemporaryDirectory() as root:
++            files = {}
++            for pid, name in enumerate(['cosmic-comp', 'cosmic-term', None]):
++                path = Path(root, str(pid))
++                path.mkdir()
++                if name:
++                    (path/'comm').write_text(name + '\n')
++                files[pid] = path/'fdinfo'/'3'
++            self.assertEqual(compositor_clients(files), {0})
++
+     def test_cycles(self):
+         a = {(1,'vcs'): (30,100), (2,'vcs'): (50,100)}
+         b = {(1,'vcs'): (35,200), (2,'vcs'): (53,200)}
+@@ -41,17 +60,44 @@ class Tests(unittest.TestCase):
+                 (d/name).write_text(value)
+             script = READER.replace('/sys/class/powercap',root)
+             script = script.replace("int(os.environ['PKEXEC_UID'])",'os.getuid()').replace('os.setgroups([])','pass')
+-            with subprocess.Popen([sys.executable,'-I','-S','-u','-c',script],stdin=subprocess.PIPE,
++            with subprocess.Popen([sys.executable,'-I','-S','-u','-c',script,'--energy'],stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE,text=True) as child:
+-                self.assertEqual(child.stdout.readline().strip(),'- -')
++                first = child.stdout.readline().split()
++                self.assertEqual(first[:2], ['-', '-'])
+                 (d/'energy_uj').write_text('2000000')
+-                watts,psys=child.stdout.readline().split()
++                watts,psys,end,package,platform=child.stdout.readline().split()
++                self.assertEqual(package, first[2] + ',12000000')
++                self.assertEqual(platform, '-')
+                 child.stdin.close()
+                 self.assertEqual(child.wait(timeout=2),0)
+                 self.assertEqual(psys,'-')
+                 self.assertAlmostEqual(float(watts),12,delta=1)
+ 
+ class EnergyTests(unittest.TestCase):
++    def test_counter_intervals(self):
++        import csv
++        from energy import Recording
++        with tempfile.TemporaryDirectory() as root:
++            r = Recording(Path(root))
++            r.start = 10
++            r.add_counters(10.5, '9.5,10000000', '-')
++            r.append(10.5, dict(battery_W=None))
++            r.add_counters(12, '10.5,12000000', '10.5,18000000')
++            r.add_counters(12, '10.5,12000000', '10.5,18000000')
++            r.add_counters(17, '12,50000000', '-')
++            r.add_counters(18, '17,7000000', '-')
++            r.append(18, dict(battery_W=None))
++            self.assertIn('Platform  ·  18 J', r.summary())
++            self.assertIn('12.00 W avg', r.summary())
++            r.close()
++            with open(r.file.name) as f:
++                first, last = csv.DictReader(f)
++            self.assertEqual(first['package_J'], '')
++            self.assertEqual(float(last['package_J']), 19)
++            self.assertEqual(float(last['package_s']), 2.5)
++            self.assertEqual(float(last['platform_J']), 18)
++            self.assertEqual(float(last['platform_s']), 1.5)
++
+     def test_discharge_only(self):
+         from energy import battery
+         with tempfile.TemporaryDirectory() as root:
+diff --git a/src/backend/kms/mod.rs b/src/backend/kms/mod.rs
+index 5fcbb87891436bc3b5955c677531e6c3b041fe66..a78358ce95ee6d8939af0374b63539b718c54df8 100644
+--- a/src/backend/kms/mod.rs
++++ b/src/backend/kms/mod.rs
+@@ -65,6 +65,28 @@ mod device;
+ mod drm_helpers;
+ pub mod render;
+ mod surface;
++
++// Tag the destination without forcing an extra frame before the client commits.
++// Only an event timestamp crosses threads. No key or pointer data is stored.
++#[derive(Default)]
++struct InputStamp(std::sync::atomic::AtomicU64);
++
++pub(crate) fn note_input(output: &Output, now: Duration) {
++    output
++        .user_data()
++        .get_or_insert_threadsafe(InputStamp::default)
++        .0
++        .store(now.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
++}
++
++fn take_input(output: &Output) -> Duration {
++    output
++        .user_data()
++        .get::<InputStamp>()
++        .map_or(Duration::ZERO, |stamp| {
++            Duration::from_nanos(stamp.0.swap(0, std::sync::atomic::Ordering::Relaxed))
++        })
++}
+ use device::*;
+ pub(crate) use surface::Surface;
+ pub use surface::Timings;
+diff --git a/src/backend/kms/surface/mod.rs b/src/backend/kms/surface/mod.rs
+index 0362df02826fd9849c471599e75137163eaa46e0..8083cd18415ddf820d897f904e19228d259a4338 100644
+--- a/src/backend/kms/surface/mod.rs
++++ b/src/backend/kms/surface/mod.rs
+@@ -144,6 +144,7 @@ pub struct SurfaceThreadState {
+     timings: Timings,
+     trace: Option<latency::Trace>,
+     frame_callback_seq: usize,
++    retry_at_estimated_vblank: bool,
+     thread_sender: Sender<SurfaceCommand>,
+ 
+     output: Output,
+@@ -592,6 +593,7 @@ fn surface_thread(
+         timings: Timings::new(None, None, false, target_node),
+         trace: latency::Trace::new(&name),
+         frame_callback_seq: 0,
++        retry_at_estimated_vblank: false,
+         thread_sender,
+ 
+         output,
+@@ -1038,7 +1040,10 @@ impl SurfaceThreadState {
+         }
+ 
+         let now = self.clock.now().into();
+-        let (estimated_presentation, render_start) = self.timings.next_frame(now);
++        let (estimated_presentation, wait) = self.timings.next_frame(now);
++        let render_start = self
++            .timings
++            .input_delay(now, super::take_input(&self.output), wait);
+         // An immediate redraw has no planned sleep to compensate for.
+         let planned_start = (!render_start.is_zero()).then_some(now + render_start);
+ 
+@@ -1189,7 +1194,8 @@ impl SurfaceThreadState {
+                 vrr,
+             );
+         let mut elements = crate::backend::render::wayland::blur_effect::with_budget(
+-            self.timings.reduce_effects() && !vrr,
++            (self.timings.reduce_effects() && !vrr)
++                || crate::config::animations::get().battery_saver,
+             || {
+                 output_elements(
+                     Some(&render_node),
+@@ -1600,19 +1606,18 @@ impl SurfaceThreadState {
+                 estimated_vblank: token,
+                 ..
+             } => {
++                // Keep the earlier timer, including any retry requested since it was armed.
++                self.retry_at_estimated_vblank |= force;
+                 self.state = QueueState::WaitingForEstimatedVBlank(token);
+                 return;
+             }
+         }
+ 
+-        let now = self.clock.now();
+-        let mut duration = target_presentation_time.saturating_sub(now.into());
+-
+-        // No use setting a zero timer, since we'll send frame callbacks anyway right after the call to
+-        // render(). This can happen for example with unknown presentation time from DRM.
+-        if duration.is_zero() {
+-            duration += self.timings.refresh_interval();
+-        }
++        // A new timer must not inherit requests from a cancelled timer.
++        self.retry_at_estimated_vblank = force;
++        let duration = self
++            .timings
++            .estimated_vblank_delay(self.clock.now().into(), target_presentation_time);
+ 
+         trace!("queueing estimated vblank timer to fire in {duration:?}");
+ 
+@@ -1620,7 +1625,7 @@ impl SurfaceThreadState {
+         let token = self
+             .loop_handle
+             .insert_source(timer, move |_, _, data| {
+-                data.on_estimated_vblank(force);
++                data.on_estimated_vblank(data.retry_at_estimated_vblank);
+                 TimeoutAction::Drop
+             })
+             .unwrap();
+diff --git a/src/backend/kms/surface/timings.rs b/src/backend/kms/surface/timings.rs
+index d82c99869d8998679bd3c64e41dece851b2542dd..2349d5b1922c2c30299d2ee5643dc575afed3203 100644
+--- a/src/backend/kms/surface/timings.rs
++++ b/src/backend/kms/surface/timings.rs
+@@ -386,9 +386,36 @@ impl Timings {
+         if !self.vrr && !interval.is_zero() && near_vblank {
+             wait = wait.min(interval / 4);
+         }
++        // A quiet output can need extra time to wake the GPU. After a
++        // skipped refresh keep a short batching window for related commits.
++        // Leave the presentation target and continuous animation cadence alone.
++        if !self.vrr
++            && !interval.is_zero()
++            && self.previous_frames.back().is_some_and(|frame| {
++                let last: Duration = frame.presentation_presented.into();
++                now.saturating_sub(last) >= interval + jitter
++            })
++        {
++            wait = wait.min(interval / 8);
++        }
+         (target, wait)
+     }
+ 
++    // Limit the total wait from input to scheduled work on the next client
++    // update. Do not disturb pending timers or change presentation targets.
++    pub fn input_delay(&self, now: Duration, input: Duration, wait: Duration) -> Duration {
++        let interval = self.refresh_interval();
++        if self.vrr
++            || interval.is_zero()
++            || input.is_zero()
++            || input > now
++            || now - input >= interval
++        {
++            return wait;
++        }
++        wait.min((interval / 4).saturating_sub(now - input))
++    }
++
+     fn presentation_delay(&mut self, mut now: Duration) -> Duration {
+         let Some(refresh_interval_ns) = self.refresh_interval_ns else {
+             return Duration::ZERO;
+@@ -446,6 +473,20 @@ impl Timings {
+         }
+     }
+ 
++    pub fn estimated_vblank_delay(&self, now: Duration, target: Duration) -> Duration {
++        if target > now {
++            return target - now;
++        }
++        let interval = self.refresh_interval();
++        if self.vrr || target.is_zero() || interval.is_zero() {
++            return interval;
++        }
++        // An overdue empty frame can rejoin the fixed refresh grid. Leave at
++        // least half a period before firing to avoid a near-immediate retry.
++        let phase = (now - target).as_nanos() % interval.as_nanos();
++        (interval - Duration::from_nanos(phase as u64)).max(interval / 2)
++    }
++
+     pub fn past_min_render_time(&self, clock: &Clock<Monotonic>) -> bool {
+         let now: Duration = clock.now().into();
+         let Some(min_refresh_interval_ns) = self.min_refresh_interval_ns else {
+@@ -532,7 +573,24 @@ impl Timings {
+             return estimated_presentation_time.saturating_sub(baseline + BASE_SAFETY_MARGIN);
+         };
+ 
+-        let margin = avg_submittime + BASE_SAFETY_MARGIN + self.extra_margin;
++        // Include blocking GPU waits and KMS submission in the forecast.
++        // Leave small variations inside the existing safety margin and let
++        // peaks expire after five frames. Do not stack with late-frame recovery.
++        let reserve = if !self.vrr && !self.refresh_interval().is_zero() {
++            let peak = self
++                .previous_frames
++                .iter()
++                .rev()
++                .take(SAMPLE_TIME_WINDOW)
++                .map(Frame::submit_time)
++                .max()
++                .unwrap_or_default();
++            peak.saturating_sub(avg_submittime + BASE_SAFETY_MARGIN / 2)
++                .min(self.refresh_interval() / 8)
++        } else {
++            Duration::ZERO
++        };
++        let margin = avg_submittime + BASE_SAFETY_MARGIN + self.extra_margin.max(reserve);
+         estimated_presentation_time.saturating_sub(margin)
+     }
+ }
+@@ -643,6 +701,46 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn input_budget_counts_client_time_and_expires() {
++        let ms = Duration::from_millis;
++        let mut t = fixed_refresh();
++        for interval in [ms(10), Duration::from_nanos(16_666_667)] {
++            t.set_refresh_interval(Some(interval));
++            let now = ms(100);
++            let delay = |stamp| t.input_delay(now, stamp, ms(8));
++            assert_eq!(delay(now), interval / 4);
++            assert_eq!(delay(now - ms(2)), interval / 4 - ms(2));
++            assert_eq!(delay(now - ms(5)), Duration::ZERO);
++            for stale in [now - interval, Duration::ZERO, now + ms(1)] {
++                assert_eq!(delay(stale), ms(8));
++            }
++            assert_eq!(t.input_delay(now, now, ms(1)), ms(1));
++        }
++        t.set_vrr(true);
++        assert_eq!(t.input_delay(ms(100), ms(100), ms(8)), ms(8));
++    }
++
++    #[test]
++    fn slow_submission_reserve_is_bounded_and_expires() {
++        let mut t = fixed_refresh();
++        let ms = Duration::from_millis;
++        let frame = |cost: u64| Frame {
++            render_start: ms(10).into(),
++            presentation_submitted: ms(10 + cost).into(),
++            presentation_presented: ms(26).into(),
++            render_duration_elements: Duration::ZERO,
++            render_duration_draw: Duration::ZERO,
++        };
++        t.previous_frames.push_back(frame(12));
++        for _ in 0..4 {
++            t.previous_frames.push_back(frame(2));
++        }
++        assert_eq!(t.render_delay(ms(16)), ms(7));
++        t.previous_frames.push_back(frame(2));
++        assert_eq!(t.render_delay(ms(16)), ms(11));
++    }
++
+     #[test]
+     fn missed_refresh_advances_rendering_but_preserves_target_and_recovers() {
+         let mut timings = fixed_refresh();
+@@ -796,6 +894,40 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn idle_wakeup_caps_only_the_wait_and_preserves_deadlines() {
++        let ms = Duration::from_millis;
++        for interval in [ms(10), Duration::from_nanos(16_666_667)] {
++            let mut t = fixed_refresh();
++            t.set_refresh_interval(Some(interval));
++            let last = ms(100);
++            for i in (0..SAMPLE_TIME_WINDOW as u32).rev() {
++                let end = last - interval * i;
++                t.previous_frames.push_back(Frame {
++                    render_start: (end - ms(5)).into(),
++                    render_duration_elements: Duration::ZERO,
++                    render_duration_draw: ms(2),
++                    presentation_submitted: (end - ms(3)).into(),
++                    presentation_presented: end.into(),
++                });
++            }
++            assert_eq!(t.next_frame(last), (last + interval, interval / 4));
++            assert_eq!(
++                t.next_frame(last + interval + ms(1)),
++                (last + interval * 2, interval / 8)
++            );
++            assert_eq!(
++                t.next_frame(last + interval * 6 - ms(1)),
++                (last + interval * 6, Duration::ZERO)
++            );
++            t.set_vrr(true);
++            assert_eq!(
++                t.next_frame(last + interval * 2),
++                (Duration::ZERO, Duration::ZERO)
++            );
++        }
++    }
++
+     #[test]
+     fn early_fixed_refresh_targets_the_following_vblank() {
+         let ms = Duration::from_millis;
+@@ -822,6 +954,28 @@ mod tests {
+         assert_eq!(t.stats.unwrap().early_predictions, 1);
+     }
+ 
++    #[test]
++    fn overdue_empty_frames_recover_phase_with_a_bounded_wait() {
++        let ms = Duration::from_millis;
++        let mut t = fixed_refresh();
++        for (now, target, delay) in [
++            (99, 100, 1),
++            (100, 100, 16),
++            (105, 100, 11),
++            (115, 100, 8),
++            (116, 100, 16),
++            (121, 100, 11),
++            (105, 0, 16),
++        ] {
++            assert_eq!(t.estimated_vblank_delay(ms(now), ms(target)), ms(delay));
++        }
++        t.set_vrr(true);
++        assert_eq!(t.estimated_vblank_delay(ms(105), ms(100)), ms(16));
++        t.set_vrr(false);
++        t.set_refresh_interval(None);
++        assert_eq!(t.estimated_vblank_delay(ms(105), ms(100)), ms(0));
++    }
++
+     #[test]
+     fn presentation_target_is_absolute_but_render_timer_is_relative() {
+         let mut timings = fixed_refresh();
+diff --git a/src/config/animations.rs b/src/config/animations.rs
+index c3c110cf125517d261e53da729ef2b86e07bc04f..8bdcdaa8dec01f6ab6199a4053ee748ed1705963 100644
+--- a/src/config/animations.rs
++++ b/src/config/animations.rs
+@@ -6,6 +6,30 @@ use std::{
+     time::Duration,
+ };
+ 
++use std::sync::atomic::{AtomicBool, Ordering};
++
++static ON_BATTERY: AtomicBool = AtomicBool::new(false);
++
++pub(crate) fn set_on_battery(value: bool) {
++    ON_BATTERY.store(value, Ordering::Relaxed);
++}
++
++fn effective(mut prefs: Animations, on_battery: bool) -> Animations {
++    prefs.battery_saver |= prefs.auto_battery_saver && on_battery;
++    prefs
++}
++
++#[test]
++fn automatic_saver_preserves_manual_settings() {
++    let mut prefs = Animations::default();
++    assert!(effective(prefs, true).battery_saver);
++    assert!(!effective(prefs, false).battery_saver);
++    prefs.auto_battery_saver = false;
++    assert!(!effective(prefs, true).battery_saver);
++    prefs.battery_saver = true;
++    assert!(effective(prefs, false).battery_saver);
++}
++
+ static CURRENT: LazyLock<RwLock<Animations>> = LazyLock::new(|| RwLock::new(Animations::default()));
+ 
+ pub(super) fn set(value: Animations) {
+@@ -13,7 +37,7 @@ pub(super) fn set(value: Animations) {
+ }
+ 
+ pub(crate) fn get() -> Animations {
+-    *CURRENT.read().unwrap()
++    effective(*CURRENT.read().unwrap(), ON_BATTERY.load(Ordering::Relaxed))
+ }
+ 
+ pub(crate) fn duration(field: impl FnOnce(Animations) -> u32) -> Duration {
+diff --git a/src/dbus/mod.rs b/src/dbus/mod.rs
+index c24000fbcc7b37ada3613639a0ba0a5ede1d9180..ec994a0525bdb70046c992d3e773b13e80c0f99e 100644
+--- a/src/dbus/mod.rs
++++ b/src/dbus/mod.rs
+@@ -145,6 +145,12 @@ async fn init_session(state: &DBusState) -> zbus::Result<()> {
+ 
+ async fn init_system(state: &DBusState) -> zbus::Result<()> {
+     let conn = state.system_conn().await?.clone();
++    let power_conn = conn.clone();
++    state.spawn(async move {
++        if let Err(err) = power::watch_battery(&power_conn).await {
++            tracing::debug!(?err, "Automatic animation power saving unavailable");
++        }
++    });
+     let evlh = state.0.evlh.clone();
+     state.spawn(async move {
+         if let Err(err) = power_hot_plug_task(conn, evlh).await {
+diff --git a/src/dbus/power.rs b/src/dbus/power.rs
+index 8a067d52ce96b55e52cb50e986fda51ac95f74bc..0b51b51bef74d4022dba311cf349a5eab25df139 100644
+--- a/src/dbus/power.rs
++++ b/src/dbus/power.rs
+@@ -84,3 +84,29 @@ pub async fn init(conn: &Connection) -> anyhow::Result<PowerDaemonProxy<'static>
+     proxy.0.introspect().await?;
+     Ok(proxy)
+ }
++
++#[zbus::proxy(
++    interface = "org.freedesktop.UPower",
++    default_service = "org.freedesktop.UPower",
++    default_path = "/org/freedesktop/UPower"
++)]
++trait PowerSource {
++    #[zbus(property)]
++    fn on_battery(&self) -> zbus::Result<bool>;
++}
++
++// Subscribe before reading the initial value so a simultaneous unplug is seen.
++// Only the effective animation settings change, never the saved file or CPU profile.
++pub(super) async fn watch_battery(conn: &Connection) -> zbus::Result<()> {
++    use crate::config::animations::set_on_battery;
++    use futures_util::StreamExt;
++
++    let source = PowerSourceProxy::new(conn).await?;
++    let mut changes = source.receive_on_battery_changed().await;
++    set_on_battery(source.on_battery().await?);
++    while let Some(change) = changes.next().await {
++        set_on_battery(change.get().await.unwrap_or(false));
++    }
++    set_on_battery(false);
++    Ok(())
++}
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index fbd41e9fdd97dbf0cb627df71afa74b706ed5579..65ee2de2d57d09c2daa2c42472aaeff7798d580b 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -269,7 +269,10 @@ impl State {
+                     }
+                 }
+                 // KMS also schedules any mirrors of this output.
+-                InputRedraw::Pointer(output) => kms.schedule_render(&output),
++                InputRedraw::Pointer(output) => {
++                    crate::backend::kms::note_input(&output, self.common.clock.now().into());
++                    kms.schedule_render(&output);
++                }
+                 InputRedraw::ClientCommit => {}
+             }
+         }
+@@ -453,6 +456,10 @@ impl State {
+                             && let Some(surface) = focus.wl_surface()
+                             && let Some(client) = surface.client()
+                         {
++                            crate::backend::kms::note_input(
++                                &seat.focused_or_active_output(),
++                                self.common.clock.now().into(),
++                            );
+                             let _ = self
+                                 .common
+                                 .display_handle
+@@ -1330,6 +1337,10 @@ impl State {
+                             && self.common.shell.read().input_redraw_is_local()
+                             && crate::wayland::handlers::data_device::get_dnd_icon(&seat).is_none()
+                         {
++                            crate::backend::kms::note_input(
++                                &seat.active_output(),
++                                self.common.clock.now().into(),
++                            );
+                             *redraw = InputRedraw::ClientCommit;
+                         }
+                         ptr.axis(self, frame);
+diff --git a/src/lib.rs b/src/lib.rs
+index a3080b2e8a7e28b4c8a1515580d0930094871b0a..6a7a4b97b1c13b7cfab5a3a83bb37a6c98f0e2de 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -222,11 +222,7 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
+ 
+         {
+             let shell = state.common.shell.read();
+-            let deadline = shell
+-                .workspaces
+-                .spaces()
+-                .filter_map(|space| space.tiling_layer.next_layout_deadline())
+-                .min();
++            let deadline = shell.workspaces.next_layout_deadline();
+             if layout_timer.map(|(at, _)| at) != deadline {
+                 if let Some((_, token)) = layout_timer.take() {
+                     state.common.event_loop_handle.remove(token);
+diff --git a/src/shell/layout/floating/mod.rs b/src/shell/layout/floating/mod.rs
+index 9bd215fff14fec1db04a4180eabf7692608bf434..5584a99cd09fcd41d74667216b3b176e9b4fdb0e 100644
+--- a/src/shell/layout/floating/mod.rs
++++ b/src/shell/layout/floating/mod.rs
+@@ -1535,6 +1535,13 @@ impl FloatingLayout {
+         query.dirty(&self.dirty) || !self.animations.is_empty()
+     }
+ 
++    pub(crate) fn animation_deadline(&self) -> Option<Instant> {
++        self.animations
++            .values()
++            .map(|anim| *anim.start() + anim.duration())
++            .min()
++    }
++
+     pub fn update_animation_state(&mut self) {
+         let was_empty = self.animations.is_empty();
+         self.animations
+diff --git a/src/shell/layout/tiling/mod.rs b/src/shell/layout/tiling/mod.rs
+index 59e34507a4f0a43684e68c93d581389b6a28e369..95e467a5ce6d0b22b44f81aa74d03027135fc648 100644
+--- a/src/shell/layout/tiling/mod.rs
++++ b/src/shell/layout/tiling/mod.rs
+@@ -523,6 +523,32 @@ pub struct RestoreTilingState {
+     pub sizes: Vec<i32>,
+ }
+ 
++#[test]
++fn hidden_layout_retires_at_its_deadline_without_a_render() {
++    use smithay::output::{PhysicalProperties, Subpixel};
++    let output = Output::new(
++        "test".into(),
++        PhysicalProperties {
++            size: (0, 0).into(),
++            subpixel: Subpixel::Unknown,
++            make: "test".into(),
++            model: "test".into(),
++            serial_number: "test".into(),
++        },
++    );
++    let mut layout = TilingLayout::new(Default::default(), Default::default(), &output);
++    assert!(layout.animation_deadline().is_none());
++    layout.queue.push_tree(Tree::new(), CLOSE_REFLOW, None);
++    layout.update_animation_state();
++    let start = layout.queue.animation_start.unwrap();
++    let duration = playback_duration(CLOSE_REFLOW);
++    assert_eq!(layout.animation_deadline(), Some(start + duration));
++    layout.queue.animation_start = Some(start - duration);
++    layout.update_animation_state();
++    assert!(layout.animation_deadline().is_none());
++    assert_eq!(layout.queue.trees.len(), 1);
++}
++
+ impl TilingLayout {
+     pub fn new(
+         theme: cosmic::Theme,
+@@ -2676,6 +2702,11 @@ impl TilingLayout {
+         }
+     }
+ 
++    pub(crate) fn animation_deadline(&self) -> Option<Instant> {
++        let start = self.queue.animation_start?;
++        Some(start + playback_duration(self.queue.trees.get(1)?.1))
++    }
++
+     pub(crate) fn next_layout_deadline(&self) -> Option<Instant> {
+         let hover = self
+             .queue
+diff --git a/src/shell/mod.rs b/src/shell/mod.rs
+index d634d7c953eab900c37364dbb0769fdafe7ed2b0..265f0f3e7b529cc642d449a197e808068460d2fa 100644
+--- a/src/shell/mod.rs
++++ b/src/shell/mod.rs
+@@ -554,6 +554,33 @@ fn merge_workspaces(
+ */
+ 
+ impl WorkspaceSet {
++    fn needs_frames(&self, index: usize, workspace: &Workspace) -> bool {
++        use crate::wayland::handlers::image_copy_capture::SessionHolder;
++        index == self.active
++            || self
++                .previously_active
++                .is_some_and(|(previous, _)| previous == index)
++            || workspace.has_sessions()
++    }
++
++    fn next_deadline(&self) -> Option<Instant> {
++        self.workspaces
++            .iter()
++            .enumerate()
++            .filter_map(|(index, workspace)| {
++                let layout = workspace.tiling_layer.next_layout_deadline();
++                if self.needs_frames(index, workspace) {
++                    layout
++                } else {
++                    layout
++                        .into_iter()
++                        .chain(workspace.hidden_animation_deadline())
++                        .min()
++                }
++            })
++            .min()
++    }
++
+     fn animation_requested(&self, query: AnimationQuery, shared: bool, zoom_enabled: bool) -> bool {
+         shared
+             || self
+@@ -564,7 +591,10 @@ impl WorkspaceSet {
+             || self
+                 .workspaces
+                 .iter()
+-                .any(|workspace| workspace.animation_requested(query))
++                .enumerate()
++                .any(|(index, workspace)| {
++                    self.needs_frames(index, workspace) && workspace.animation_requested(query)
++                })
+             || (zoom_enabled
+                 && self
+                     .output
+@@ -1533,6 +1563,13 @@ impl Workspaces {
+         self.sets.iter_mut()
+     }
+ 
++    pub(crate) fn next_layout_deadline(&self) -> Option<Instant> {
++        self.sets
++            .values()
++            .filter_map(WorkspaceSet::next_deadline)
++            .min()
++    }
++
+     pub fn spaces(&self) -> impl Iterator<Item = &Workspace> {
+         self.sets.values().flat_map(|set| set.workspaces.iter())
+     }
+@@ -5623,6 +5660,16 @@ mod animation_tests {
+         let external = make_set("DP-4");
+         let schedule =
+             |set: &WorkspaceSet| set.animation_requested(AnimationQuery::Schedule, false, false);
++        // An invisible workspace keeps its final damage until visible. The
++        // previous workspace still needs frames during a paused swipe.
++        laptop.workspaces[1].dirty.store(true, Ordering::Release);
++        assert!(!schedule(&laptop));
++        assert!(!laptop.animation_requested(AnimationQuery::Inspect, false, false));
++        assert!(laptop.next_deadline().is_none());
++        assert!(laptop.workspaces[1].dirty.load(Ordering::Acquire));
++        laptop.previously_active = Some((1, WorkspaceDelta::new_gesture(true)));
++        assert!(schedule(&laptop));
++        assert!(!schedule(&laptop));
+         laptop.previously_active = Some((1, WorkspaceDelta::Shortcut(Instant::now())));
+         assert!(schedule(&laptop));
+         assert!(!schedule(&external));
+diff --git a/src/shell/transition.rs b/src/shell/transition.rs
+index 80c465af17fbfe4a299f4fbe4f16d72afd18f28e..a9343fea72f6b7c3d12d7239e170e397d2252249 100644
+--- a/src/shell/transition.rs
++++ b/src/shell/transition.rs
+@@ -159,6 +159,10 @@ pub(super) struct Snapshot {
+     preview: Mutex<(Preview, bool)>,
+ }
+ impl Snapshot {
++    pub(super) fn deadline(&self) -> Instant {
++        self.start + self.duration()
++    }
++
+     pub(super) fn running(&self) -> bool {
+         self.start.elapsed() < self.duration()
+     }
+diff --git a/src/shell/workspace.rs b/src/shell/workspace.rs
+index 9b73b2b7bb68224bad1563a7789d332073c03559..085d22bc7ecf475e6e07f9c1a785fdb1e824bb41 100644
+--- a/src/shell/workspace.rs
++++ b/src/shell/workspace.rs
+@@ -566,6 +566,25 @@ impl Workspace {
+             || query.dirty(&self.dirty)
+     }
+ 
++    // Finish configure queues and release snapshots on the main loop, even
++    // when nothing on the display needs another presentation. Only the front
++    // closing snapshot can retire. Later entries must not arm a past deadline.
++    pub(super) fn hidden_animation_deadline(&self) -> Option<Instant> {
++        self.tiling_layer
++            .animation_deadline()
++            .into_iter()
++            .chain(self.floating_layer.animation_deadline())
++            .chain(self.restoring.as_ref().map(|(_, anim)| anim.deadline()))
++            .chain(self.closing.front().map(|anim| anim.deadline()))
++            .chain(self.fullscreen_surfaces.iter().flat_map(|f| {
++                f.start_at
++                    .into_iter()
++                    .chain(f.ended_at)
++                    .map(|start| start + FULLSCREEN_ANIMATION_DURATION)
++            }))
++            .min()
++    }
++
+     pub fn update_animations(&mut self) -> HashMap<ClientId, Client> {
+         if self.restoring.as_ref().is_some_and(|(m, animation)| {
+             !animation.running() || !m.alive() || m.is_maximized(true) || m.is_minimized()
+diff --git a/verification/README.md b/verification/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..2161805fb96463cf1a0cea70fca04ced442e5845
+--- /dev/null
++++ b/verification/README.md
+@@ -0,0 +1,146 @@
++# KMS scheduling checks
++
++These checks compare the scheduler at `51c6e52b` with the working tree.
++They do not measure compositor FPS.
++Run from the repository root. Generated files go under `target/formal`.
++
++## Fixed refresh timing
++
++`Timing.v` and `Timing.lean` use unbounded natural numbers in nanoseconds.
++They assume a positive period, consistent clocks and representable intermediate
++values. They omit VRR, mode changes, unknown targets and overflow.
++
++* In the baseline `Timings::presentation_delay`, when the previous timestamp is ahead
++  of the clock by less than one interval, the shifted clock makes
++  `next_frame` target the previous timestamp. Coq's `false_miss` includes the
++  integer division and proves that a presentation one period later exceeds
++  the half-period miss threshold. The Rust witness exercises the current
++  implementation with a synthetic timestamp and a non-NVIDIA fixed output.
++  The corrected prediction targets last + period. With KMS timing logging
++  enabled, `early_predictions` counts corrections per reporting window.
++  This counts scheduling decisions, including timers later cancelled.
++* In the baseline `queue_estimated_vblank`, an empty submission with a known overdue target
++  waits a full period. For a stable refresh grid, let elapsed be time since
++  that target. Waiting period − (elapsed mod period) instead lands on the
++  next strictly future boundary and saves exactly elapsed mod period.
++  For example, 5 ms overdue at a 16.67 ms period gives an 11.67 ms wait.
++  The implementation clamps the result from below at half a period.
++  Both proof assistants check the bounds and alignment when the floor is
++  inactive. The floor may move a callback off the grid. The proofs cover
++  timer arithmetic only. They assume a known target and fixed refresh.
++
++```sh
++mkdir -p target/formal
++lean verification/Timing.lean
++cp verification/Timing.v target/formal/
++(cd target/formal && coqc Timing.v)
++# With matching release dependencies and a single build of each crate
++rustc --edition 2024 -C target-cpu=native -L dependency=target/release/deps \
++  --extern smithay=$(echo target/release/deps/libsmithay-*.rlib) \
++  --extern tracing=$(echo target/release/deps/libtracing-*.rlib) \
++  verification/early.rs -o target/formal/early
++target/formal/early
++```
++
++The witness expects a 116 ms target and no extra margin for a 99 ms clock
++sample, 100 ms previous timestamp and 16 ms period.
++
++## Retry coverage
++
++`Retry.tla` models a single active output with no animation. An empty frame
++arms a timer without a retry. A second request runs before that timer fires,
++skips a cursor update and needs a retry. The old timer retains its initial
++flag and can fire without queuing a redraw. This path requires the VRR
++cursor-skip condition in `SurfaceThreadState::redraw`. The model permits
++that ordering and abstracts away actual deadlines, device state and
++page flips. A physical VRR trace would be needed to establish frequency.
++
++Set `TLA_JAR` to an absolute path to tla2tools.jar. The first run should
++report a RetryCovered violation. The second merges force flags and should
++exhaust nine states without a violation. This checks retry coverage. Eventual
++delivery and the cost of redundant retries remain outside the model.
++
++```sh
++mkdir -p target/formal
++cp verification/Retry* target/formal/
++cd target/formal
++java -cp "$TLA_JAR" tlc2.TLC -metadir statesFALSE -config RetryFALSE.cfg Retry
++java -cp "$TLA_JAR" tlc2.TLC -metadir statesTRUE -config RetryTRUE.cfg Retry
++```
++
++## Local environment used for this run
++
++The local Coq 8.18 packages were extracted under the ignored build directory.
++For this workspace, run the following from the repository root before the commands above.
++
++```sh
++source target/local-env
++export TLA_JAR="$PWD/target/formal/tla2tools.jar"
++export OCAMLFIND_CONF="$PWD/target/formal/findlib.conf"
++export COQLIB="$PWD/target/formal/local/usr/lib/ocaml/coq"
++export COQCORELIB="$PWD/target/formal/local/usr/lib/ocaml/coq-core"
++export PATH="$PWD/target/formal/local/usr/bin:$PATH"
++```
++
++## Isolated Rust comparison and live vblank sampling
++
++After loading the local environment above, run these commands from the root.
++
++```sh
++python3 verification/scheduler.py
++gcc -Wall -I"$C_INCLUDE_PATH/libdrm" verification/vblank.c -ldrm -o target/formal/vblank
++timeout 40 target/formal/vblank /dev/dri/card0
++```
++
++The Python driver extracts QueueState and three scheduling methods and compiles
++them with timings.rs from each revision. It reads the baseline using git show
++and the candidate from disk. Both must match the release dependencies.
++The candidate aligns overdue fixed-refresh timers, corrects early fixed-refresh
++timestamps within one period, and merges forced retries into the active timer.
++The comparison uses actual calloop timers. The test desktop has no animations.
++A stub supplies two empty renders and assumes a fullscreen client begins
++driving VRR on the second render. The minimum interval check uses the real
++clock. The second render must run before expiry of the first timer, so a busy
++machine may invalidate this test setup. No GPU or actual cursor is involved.
++
++The 500 timestamp inputs sweep 1–500 microseconds of lead. Each input assumes
++a successful presentation at the next refresh. Timer results are medians of
++15 dispatches per case, measured from queueing the timer. The 16 ms case
++exercises the half-period floor. The harness checks the minimum wait
++from timer registration. Unknown targets and VRR keep the original fallback.
++
++The scheduler harness also sweeps 60,006 scheduling points across six
++refresh periods. For a fixed output that skipped a refresh, it checks that
++the next presentation target stays on the same refresh grid and that the
++timer waits at most one eighth of a period. The stub supplies no new input.
++The harness starts the VRR test with a fresh presentation history so the
++time spent on the sweep does not count toward the first timer.
++
++The separate DRM sampler opens the device read-only and waits for 600 vblanks
++per active CRTC. Negative wake offsets mean that the timestamp was still in
++the future at wakeup. This does not measure when COSMIC processes the event
++or calls next_frame. No changes to display configuration are required.
++
++## Fixed-refresh trace replay
++
++Use a single output trace from the dashboard latency test and the corresponding
++refresh period in nanoseconds. With the release dependencies above, run
++
++```sh
++mkdir -p target/formal
++TIMINGS_RS="$PWD/src/backend/kms/surface/timings.rs" \
++rustc --edition 2024 -C target-cpu=native -L dependency=target/release/deps \
++  --extern smithay=$(echo target/release/deps/libsmithay-*.rlib) \
++  --extern tracing=$(echo target/release/deps/libtracing-*.rlib) \
++  verification/replay.rs -o target/formal/replay
++target/formal/replay 16667778 < "$TRACE"
++```
++
++Set TIMINGS_RS to a baseline copy to compare the same records. The replay
++counts early callbacks and checks predictions against the following refresh.
++The idle subset includes requests scheduled at least one refresh period
++plus the jitter allowance after the last recorded presentation. This is
++per output. A quiet display can still have other GPU workloads running.
++Compare idle wait and late submission counts on identical traces.
++It holds recorded arrival times, presentation times and CPU costs fixed.
++It cannot model changes to GPU completion, batching, FPS or input latency.
+diff --git a/verification/early.rs b/verification/early.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2435da95248c4dff20111dcaf9e130086facf1b7
+--- /dev/null
++++ b/verification/early.rs
+@@ -0,0 +1,34 @@
++// Run from the repository root with the release dependencies built.
++#![allow(dead_code)]
++include!("../src/backend/kms/surface/timings.rs");
++
++fn main() {
++    let ms = Duration::from_millis;
++    let last = ms(100);
++    let mut t = Timings {
++        refresh_interval_ns: NonZeroU64::new(16_000_000),
++        min_refresh_interval_ns: None,
++        vrr: false,
++        vendor: None,
++        stats: None,
++        extra_margin: Duration::ZERO,
++        budget: FrameBudget::default(),
++        pending_frame: None,
++        previous_frames: VecDeque::from([Frame {
++            render_start: ms(95).into(),
++            render_duration_elements: Duration::ZERO,
++            render_duration_draw: ms(2),
++            presentation_submitted: ms(97).into(),
++            presentation_presented: last.into(),
++        }]),
++    };
++    let (target, delay) = t.next_frame(ms(99));
++    println!("now=99ms last={last:?} target={target:?} timer={delay:?}");
++    assert_eq!(target, last + ms(16));
++    t.update_margin(target, ms(116), ms(101), Duration::ZERO);
++    assert_eq!(t.extra_margin, Duration::ZERO);
++    println!(
++        "extra margin after presentation at 116ms: {:?}",
++        t.extra_margin
++    );
++}
+diff --git a/verification/replay.rs b/verification/replay.rs
+index 727e40dfafefd02235517b5dd6e4e9b4769ce36f..259cf1fed036425988f2fbca3d87e60a6d695fc4 100644
+--- a/verification/replay.rs
++++ b/verification/replay.rs
+@@ -20,6 +20,8 @@ fn main() {
+     };
+     let (mut early, mut stale, mut tight, mut late) = (0, 0, 0, 0);
+     let mut last = Duration::ZERO;
++    let (mut idle, mut idle_wait_ns, mut idle_misses) = (0, 0u128, 0);
++    let jitter = (ns(interval) / 16).min(Duration::from_micros(750));
+     let mut dropped = 0;
+     let (mut frames, mut misses, mut close, mut wait_ns) = (0, 0, 0, 0u128);
+     for line in std::io::stdin().lock().lines().skip(1) {
+@@ -44,6 +46,11 @@ fn main() {
+         // change to subsequent event arrival or actual presentation times.
+         let submitted = now + wait + ns(v[9] - v[2]);
+         if !target.is_zero() {
++            if !last.is_zero() && now.saturating_sub(last) >= ns(interval) + jitter {
++                idle += 1;
++                idle_wait_ns += wait.as_nanos();
++                idle_misses += usize::from(submitted > target);
++            }
+             frames += 1;
+             wait_ns += wait.as_nanos();
+             misses += usize::from(submitted > target);
+@@ -72,5 +79,6 @@ fn main() {
+     println!(
+         "frames={frames} submitted_after_target={misses} under_1ms={close} total_wait_ns={wait_ns}"
+     );
++    println!("idle_frames={idle} idle_submitted_late={idle_misses} idle_wait_ns={idle_wait_ns}");
+     println!("early={early} stale_targets={stale} under_1ms_slack={tight} submitted_late={late}");
+ }
+diff --git a/verification/scheduler.py b/verification/scheduler.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..851c99fcc83569d0f891c2132b5a9b88fc04ced7
+--- /dev/null
++++ b/verification/scheduler.py
+@@ -0,0 +1,44 @@
++"""Compile the checkout's queue methods in isolation with real calloop timers."""
++from pathlib import Path
++import subprocess
++
++out = Path("target/formal")
++out.mkdir(parents=True, exist_ok=True)
++src = Path("src/backend/kms/surface")
++baseline = "51c6e52b16ae23f7e9cf65e19bb2fbdc0d59f158"
++
++
++def source(path, candidate):
++    if candidate:
++        return path.read_text()
++    return subprocess.check_output(["git", "show", f"{baseline}:{path}"], text=True)
++
++
++def section(surface, start, end):
++    i = surface.index(start)
++    return surface[i:surface.index(end, i)]
++
++
++for candidate in (False, True):
++    surface = source(src / "mod.rs", candidate)
++    timings = source(src / "timings.rs", candidate)
++    state = section(surface, "#[derive(Debug, Default)]\npub enum QueueState", "impl QueueState")
++    methods = section(surface, "    fn on_estimated_vblank",
++                      "    #[profiling::function]\n    fn redraw(")
++    methods += section(surface, "    fn queue_estimated_vblank", "    fn update_mirroring")
++    methods = methods.replace("super::take_input", "take_input")
++    code = timings + state + Path("verification/scheduler.rs").read_text().replace(
++        "// QUEUE METHODS", methods)
++    name = "candidate" if candidate else "baseline"
++    path = out / (name + ".rs")
++    path.write_text(code)
++    cmd = ["rustc", "--edition=2024", "-Adead_code", "-Ctarget-cpu=native",
++           "-Ldependency=target/release/deps", str(path), "-o", str(out / name)]
++    if candidate:
++        cmd.extend(["--cfg", "candidate"])
++    for crate in ["smithay", "tracing"]:
++        libs = Path("target/release/deps").glob(f"lib{crate}-*.rlib")
++        lib = max(libs, key=lambda lib: lib.stat().st_mtime_ns)
++        cmd.extend(["--extern", f"{crate}={lib}"])
++    subprocess.run(cmd, check=True)
++    subprocess.run([out / name], check=True)
+diff --git a/verification/scheduler.rs b/verification/scheduler.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b856d56f743cffd0c0443cda3839320104363b5
+--- /dev/null
++++ b/verification/scheduler.rs
+@@ -0,0 +1,214 @@
++// Combined with timings.rs and the queue methods by scheduler.py.
++use smithay::reexports::calloop::{
++    EventLoop, LoopHandle, RegistrationToken,
++    timer::{TimeoutAction, Timer},
++};
++use std::mem;
++use tracing::{trace, warn};
++
++struct Desktop;
++
++// The timer harness has no physical input source.
++#[cfg(candidate)]
++fn take_input(_: &Desktop) -> Duration {
++    Duration::ZERO
++}
++
++impl Desktop {
++    fn name(&self) -> &str {
++        "test"
++    }
++    fn read(&self) -> &Self {
++        self
++    }
++    fn animations_going_on(&self, _: &Self) -> bool {
++        false
++    }
++}
++
++struct Harness {
++    timings: Timings,
++    clock: Clock<Monotonic>,
++    state: QueueState,
++    loop_handle: LoopHandle<'static, Self>,
++    compositor: Option<()>,
++    paused: bool,
++    mirroring: Option<Desktop>,
++    output: Desktop,
++    shell: Desktop,
++    frame_callback_seq: u32,
++    retry_at_estimated_vblank: bool,
++    renders: usize,
++}
++
++impl Harness {
++    // QUEUE METHODS
++    fn send_frame_callbacks(&self) {}
++    fn redraw(
++        &mut self,
++        target: Duration,
++        _: Option<Duration>,
++        #[cfg(candidate)] _: Duration,
++    ) -> Result<(), ()> {
++        // First render has no damage. Second is a cursor-only update with a
++        // fullscreen client now driving VRR. Stub Smithay returning EmptyFrame.
++        self.renders += 1;
++        let skip = self.renders == 2
++            && self.timings.vrr()
++            && !self.timings.past_min_render_time(&self.clock);
++        assert_eq!(skip, self.renders == 2);
++        self.queue_estimated_vblank(target, skip);
++        Ok(())
++    }
++}
++
++fn seed_history(h: &mut Harness, period: Duration) -> Duration {
++    let ms = Duration::from_millis;
++    h.timings.previous_frames.clear();
++    let last = Duration::from(h.clock.now());
++    for i in (0..5).rev() {
++        let end = last - period * i;
++        h.timings.previous_frames.push_back(Frame {
++            render_start: (end - ms(5)).into(),
++            render_duration_elements: Duration::ZERO,
++            render_duration_draw: ms(2),
++            presentation_submitted: (end - ms(3)).into(),
++            presentation_presented: end.into(),
++        });
++    }
++    last
++}
++
++fn main() {
++    let ms = Duration::from_millis;
++    let period = Duration::from_nanos(16_667_778);
++    let mut ev = EventLoop::try_new().unwrap();
++    let mut h = Harness {
++        clock: Clock::new(),
++        loop_handle: ev.handle(),
++        state: QueueState::Idle,
++        paused: false,
++        compositor: Some(()),
++        output: Desktop,
++        shell: Desktop,
++        mirroring: None,
++        frame_callback_seq: 0,
++        renders: 0,
++        retry_at_estimated_vblank: false,
++        timings: Timings {
++            refresh_interval_ns: NonZeroU64::new(period.as_nanos() as u64),
++            min_refresh_interval_ns: NonZeroU64::new(33_333_333),
++            vrr: false,
++            vendor: None,
++            stats: None,
++            extra_margin: Duration::ZERO,
++            #[cfg(candidate)]
++            budget: FrameBudget::default(),
++            pending_frame: None,
++            previous_frames: VecDeque::new(),
++        },
++    };
++    let last = seed_history(&mut h, period);
++    let mut misses = 0;
++    for us in 1..=500 {
++        let now = last - Duration::from_micros(us);
++        let (target, delay) = h.timings.next_frame(now);
++        assert_eq!(target, if cfg!(candidate) { last + period } else { last });
++        let wait = (target - now).saturating_sub(ms(5));
++        assert_eq!(
++            delay,
++            if cfg!(candidate) {
++                wait.min(period / 4)
++            } else {
++                wait
++            }
++        );
++        h.timings
++            .update_margin(target, last + period, last + ms(2), Duration::ZERO);
++        misses += usize::from(!h.timings.extra_margin.is_zero());
++        h.timings.extra_margin = Duration::ZERO;
++    }
++    assert_eq!(misses, if cfg!(candidate) { 0 } else { 500 });
++    println!("candidate={} false misses={misses}/500", cfg!(candidate));
++    #[cfg(candidate)]
++    {
++        let mut cases = 0;
++        for ns in [
++            16_667_778, 16_666_389, 10_000_000, 8_333_333, 6_944_444, 4_166_667,
++        ] {
++            h.timings.refresh_interval_ns = NonZeroU64::new(ns);
++            let cycle = Duration::from_nanos(ns);
++            for offset in [1, 100, ns / 2, ns - 1] {
++                let (target, _) = h.timings.next_frame(last - Duration::from_nanos(offset));
++                assert_eq!(target, last + cycle);
++            }
++            for step in 0..=10_000 {
++                let late = Duration::from_nanos(step * ns / 2000);
++                let idle_now = last + cycle * 2 + late;
++                let (target, delay) = h.timings.next_frame(idle_now);
++                assert_eq!(target, last + cycle * (3 + step as u32 / 2000));
++                assert!(delay <= cycle / 8);
++                assert!(delay <= (target - idle_now).saturating_sub(ms(5)));
++                let wait = h.timings.estimated_vblank_delay(last + late, last);
++                assert!(wait >= cycle / 2 && wait <= cycle);
++                if wait > cycle / 2 {
++                    assert_eq!((late + wait).as_nanos() % cycle.as_nanos(), 0);
++                }
++                cases += 1;
++            }
++        }
++        println!("verified {cases} phase and wait bounds across six refresh periods");
++        h.timings.refresh_interval_ns = NonZeroU64::new(period.as_nanos() as u64);
++    }
++    // Anchor the VRR test to a fresh presentation after the synthetic sweep.
++    seed_history(&mut h, period);
++    // Register the first empty frame, then request a second before expiry.
++    h.timings.set_vrr(true);
++    h.queue_redraw(false);
++    ev.dispatch(ms(100), &mut h).unwrap();
++    assert_eq!(h.renders, 1);
++    h.queue_redraw(false);
++    ev.dispatch(ms(100), &mut h).unwrap();
++    assert_eq!(h.renders, 2);
++    ev.dispatch(ms(100), &mut h).unwrap();
++    assert_eq!(h.frame_callback_seq, 1);
++    println!("after cursor timer: {:?}", h.state);
++    assert_eq!(matches!(h.state, QueueState::Queued(_)), cfg!(candidate));
++    if let QueueState::Queued(t) = h.state {
++        h.loop_handle.remove(t);
++    }
++    // Empty frames with a known overdue target, plus VRR and unknown controls.
++    for (vrr, late) in [(false, 5), (false, 16), (false, 21), (false, 0), (true, 5)] {
++        h.timings.set_vrr(vrr);
++        let mut waits = vec![];
++        for _ in 0..15 {
++            h.queue_redraw(false);
++            let QueueState::Queued(t) = h.state else {
++                panic!()
++            };
++            h.loop_handle.remove(t); // Stand in for a consumed render timer.
++            let now = Duration::from(h.clock.now());
++            let target = if late == 0 {
++                Duration::ZERO
++            } else {
++                now - ms(late)
++            };
++            h.queue_estimated_vblank(target, false);
++            ev.dispatch(ms(100), &mut h).unwrap();
++            assert!(matches!(h.state, QueueState::Idle));
++            waits.push(Duration::from(h.clock.now()) - now);
++        }
++        waits.sort();
++        let lower_bound = if cfg!(candidate) && late != 0 && !vrr {
++            period / 2
++        } else {
++            period
++        };
++        assert!(waits[0] >= lower_bound);
++
++        println!(
++            "vrr={vrr} overdue_ms={late} (0=unknown) median={:?}",
++            waits[7]
++        );
++    }
++}
+diff --git a/workspace-grid/README.md b/workspace-grid/README.md
+index bca5a58e1228c1cb8745ab6184a67a3f4d769b58..6065d651782803707b7697e15af64ef6a63dd143 100644
+--- a/workspace-grid/README.md
++++ b/workspace-grid/README.md
+@@ -18,7 +18,9 @@ Each card scales the desktop layout to fit. Window names and close buttons
+ overlay the previews without taking layout space. On compositors supporting
+ Wayland alpha modification, controls and borders fade in as previews settle
+ and fade out during the return animation. Inactive workspace previews fade
+-in place. A translucent black layer dims the wallpaper by 25%. Hover over
++in place. After the opening animation, inactive workspaces refresh changed
++window previews at most eight times per second. Active previews follow
++window updates. A translucent black layer dims the wallpaper by 25%. Hover over
+ a preview to reveal its close button. Desktop slots grow by up to 1.5%
+ on hover, capped at eight pixels to protect neighboring previews.
+ 
+diff --git a/workspace-grid/overview.patch b/workspace-grid/overview.patch
+index 7e33c7bc410d52377f64bde833d34ac58d8a71b6..29b0eef90ddde7b8a1a03bf946bd0f3ebe8bc056 100644
+--- a/workspace-grid/overview.patch
++++ b/workspace-grid/overview.patch
+@@ -318,10 +318,39 @@ index 937622d..b415781 100644
+              if matches {
+                  capture.start(&self.screencopy_state, &self.qh);
+ diff --git a/src/backend/wayland/screencopy.rs b/src/backend/wayland/screencopy.rs
+-index b9692e0..82c6d18 100644
++index b9692e0..b03d7a3 100644
+ --- a/src/backend/wayland/screencopy.rs
+ +++ b/src/backend/wayland/screencopy.rs
+-@@ -21,6 +21,7 @@ pub struct ScreencopySession {
++@@ -16,11 +16,36 @@ use super::{AppData, Buffer, Capture, CaptureImage, Event};
++ // Number of buffers to swap between
++ const BUFFER_COUNT: usize = 2;
++
+++fn preview_delay(grid: bool, first: bool, active: bool) -> std::time::Duration {
+++    use std::time::Duration;
+++    match (grid, first, active) {
+++        (true, true, _) => crate::view::flight::DURATION,
+++        (true, false, false) => Duration::from_millis(125),
+++        _ => Duration::ZERO,
+++    }
+++}
+++
+++#[test]
+++fn throttle_only_subsequent_background_grid_frames() {
+++    use std::time::Duration;
+++    assert_eq!(
+++        preview_delay(true, true, false),
+++        crate::view::flight::DURATION
+++    );
+++    assert_eq!(
+++        preview_delay(true, false, false),
+++        Duration::from_millis(125)
+++    );
+++    assert_eq!(preview_delay(true, false, true), Duration::ZERO);
+++    assert_eq!(preview_delay(false, false, false), Duration::ZERO);
+++}
+++
++ pub struct ScreencopySession {
++     formats: Option<Formats>,
+      // swapchain buffers
+      buffers: Option<[Buffer; BUFFER_COUNT]>,
+      session: CaptureSession,
+@@ -329,7 +358,7 @@ index b9692e0..82c6d18 100644
+      // Future signaled when buffer is signaled.
+      // if triple buffer is used, will need more than one.
+      release: Option<SubsurfaceBufferRelease>,
+-@@ -46,6 +47,7 @@ impl ScreencopySession {
++@@ -46,6 +71,7 @@ impl ScreencopySession {
+              formats: None,
+              buffers: None,
+              session,
+@@ -337,22 +366,37 @@ index b9692e0..82c6d18 100644
+              release: None,
+          }
+      }
+-@@ -158,7 +160,14 @@ impl ScreencopyHandler for AppData {
++@@ -158,7 +184,29 @@ impl ScreencopyHandler for AppData {
+          let conn = conn.clone();
+          let release = session.release.take();
+          let qh = qh.clone();
+ +        // The first preview is ready now. Let the grid move that same
+ +        // buffer before asking a live video/window for another frame.
+-+        let hold = release.is_none() && self.capture_filter.all_workspace_windows;
+++        let info = match &capture.source {
+++            CaptureSource::Toplevel(toplevel) => self
+++                .toplevel_info_state
+++                .toplevels()
+++                .find(|info| info.foreign_toplevel == *toplevel),
+++            _ => None,
+++        };
+++        let filter = &self.capture_filter;
+++        let active = info.is_none_or(|info| {
+++            info.workspace.is_empty()
+++                || info
+++                    .workspace
+++                    .iter()
+++                    .any(|w| filter.toplevels_on_workspaces.contains(w))
+++        });
+++        let delay = preview_delay(filter.all_workspace_windows, release.is_none(), active);
+ +        let generation = Arc::downgrade(&session.generation);
+          self.thread_pool.spawn_ok(async move {
+-+            if hold {
+-+                async_io::Timer::after(crate::view::flight::DURATION).await;
+++            if !delay.is_zero() {
+++                async_io::Timer::after(delay).await;
+ +            }
+              if let Some(release) = release {
+                  // Wait for buffer to be released by server
+                  release.await;
+-@@ -167,7 +176,10 @@ impl ScreencopyHandler for AppData {
++@@ -167,7 +215,10 @@ impl ScreencopyHandler for AppData {
+              let Some(session) = session.as_mut() else {
+                  return;
+              };
+@@ -364,8 +408,21 @@ index b9692e0..82c6d18 100644
+          });
+  
+          // Clear `buffer_damage` for front buffer; accumulate for other buffers.
++@@ -195,11 +246,7 @@ impl ScreencopyHandler for AppData {
++             ),
++         };
++         match &capture.source {
++-            CaptureSource::Toplevel(toplevel) => {
++-                let info = self
++-                    .toplevel_info_state
++-                    .toplevels()
++-                    .find(|info| info.foreign_toplevel == *toplevel);
+++            CaptureSource::Toplevel(_) => {
++                 if let Some(info) = info {
++                     self.send_event(Event::ToplevelCapture(info.foreign_toplevel.clone(), image))
++                 }
+ diff --git a/src/main.rs b/src/main.rs
+-index 9671265..de918c1 100644
++index 9671265..18ac6ef 100644
+ --- a/src/main.rs
+ +++ b/src/main.rs
+ @@ -64,7 +64,11 @@ struct CosmicWorkspacesConfig {
+@@ -816,6 +873,18 @@ index 9671265..de918c1 100644
+              iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                  key: Key::Named(Named::Escape),
+                  ..
++@@ -1158,6 +1381,11 @@ impl Application for App {
++     }
++
++     fn view_window(&self, id: iced::window::Id) -> cosmic::Element<'_, Self::Message> {
+++        // Destruction is asynchronous. A redraw after hide() has no closing
+++        // clock or captures and would briefly restore the fully opaque grid.
+++        if !self.visible {
+++            return cosmic::widget::space::horizontal().into();
+++        }
++         if let Some((surface, rectangle_track)) = self
++             .layer_surfaces
++             .get(&id)
+ diff --git a/src/view/mod.rs b/src/view/mod.rs
+ index ae2b727..b281b50 100644
+ --- a/src/view/mod.rs

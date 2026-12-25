@@ -1,0 +1,208 @@
+diff --git a/verification/Retry.tla b/verification/Retry.tla
+new file mode 100644
+index 0000000000000000000000000000000000000000..8eade40382d9bcb6e9cc25a8eae63bf06f17d516
+--- /dev/null
++++ b/verification/Retry.tla
+@@ -0,0 +1,25 @@
++------------------------------ MODULE Retry ------------------------------
++EXTENDS TLC
++CONSTANT Merge
++VARIABLES queued, timer, force, skipped
++vars == <<queued, timer, force, skipped>>
++Init == /\ queued = FALSE /\ timer = FALSE /\ force = FALSE /\ skipped = FALSE
++
++Request == /\ ~queued /\ queued' = TRUE /\ UNCHANGED <<timer, force, skipped>>
++
++\* Empty render. A live timer retains the original closure's force value.
++Empty(skip) ==
++    /\ queued /\ queued' = FALSE /\ timer' = TRUE
++    /\ skipped' = skip
++    /\ force' = IF timer THEN force \/ (Merge /\ skip) ELSE skip
++
++\* A successful render services outstanding content. Abstract away page flip.
++Present == /\ queued /\ queued' = FALSE /\ timer' = FALSE /\ force' = FALSE /\ skipped' = FALSE
++
++\* No animation or new external damage to rescue a missing retry.
++Fire == /\ timer /\ timer' = FALSE /\ force' = FALSE
++        /\ queued' = (queued \/ force) /\ UNCHANGED skipped
++
++Next == Request \/ Empty(TRUE) \/ Empty(FALSE) \/ Present \/ Fire
++RetryCovered == skipped => (queued \/ timer)
++=============================================================================
+diff --git a/verification/RetryFALSE.cfg b/verification/RetryFALSE.cfg
+new file mode 100644
+index 0000000000000000000000000000000000000000..af94978dc4f3ab7cbe7b966ae349bf2e0616fdcb
+--- /dev/null
++++ b/verification/RetryFALSE.cfg
+@@ -0,0 +1,4 @@
++CONSTANT Merge = FALSE
++INIT Init
++NEXT Next
++INVARIANT RetryCovered
+diff --git a/verification/RetryTRUE.cfg b/verification/RetryTRUE.cfg
+new file mode 100644
+index 0000000000000000000000000000000000000000..080637d1850ae10965ca2e89429a8d23f1ba79bf
+--- /dev/null
++++ b/verification/RetryTRUE.cfg
+@@ -0,0 +1,4 @@
++CONSTANT Merge = TRUE
++INIT Init
++NEXT Next
++INVARIANT RetryCovered
+diff --git a/verification/Timing.lean b/verification/Timing.lean
+new file mode 100644
+index 0000000000000000000000000000000000000000..bea5f7f6da32995ca8a6303ff305c01e685485ca
+--- /dev/null
++++ b/verification/Timing.lean
+@@ -0,0 +1,36 @@
++import Std
++
++-- Fixed refresh, valid target already reached. All quantities are nanoseconds.
++def alignedWait (elapsed period : Nat) := period - elapsed % period
++
++theorem next_boundary (elapsed period : Nat) (hp : 0 < period) :
++    0 < alignedWait elapsed period ∧ alignedWait elapsed period ≤ period ∧
++    elapsed + alignedWait elapsed period = (elapsed / period + 1) * period ∧
++    period - alignedWait elapsed period = elapsed % period := by
++  unfold alignedWait
++  have h := Nat.mod_lt elapsed hp
++  have eq := Nat.mod_add_div elapsed period
++  rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm (elapsed / period) period]
++  omega
++
++-- With an early timestamp, now + period lands strictly between last and last + period.
++-- The shifted clock used in presentation_delay therefore returns only the skew.
++theorem early_target (now last period : Nat)
++    (early : now < last) (small : last < now + period) :
++    now + (last + period - (now + period)) = last ∧
++    now + (last + period - now) = last + period := by
++  omega
++
++-- Apply the floor only for an overdue, known fixed-refresh target.
++def guardedWait (elapsed period : Nat) :=
++  max (alignedWait elapsed period) (period / 2)
++
++theorem guarded_bounds (elapsed period : Nat) (hp : 0 < period) :
++    0 < guardedWait elapsed period ∧
++    period / 2 ≤ guardedWait elapsed period ∧
++    guardedWait elapsed period ≤ period ∧
++    (period / 2 ≤ alignedWait elapsed period →
++      elapsed + guardedWait elapsed period = (elapsed / period + 1) * period) := by
++  obtain ⟨pos, bound, eq, _⟩ := next_boundary elapsed period hp
++  unfold guardedWait
++  omega
+diff --git a/verification/Timing.v b/verification/Timing.v
+new file mode 100644
+index 0000000000000000000000000000000000000000..7cea1d57eb17262e838e0ec4fb3fcbafebeb52ae
+--- /dev/null
++++ b/verification/Timing.v
+@@ -0,0 +1,56 @@
++From Coq Require Import Arith Lia.
++
++Definition aligned_wait (elapsed period : nat) := period - elapsed mod period.
++
++Theorem next_boundary (elapsed period : nat) (hp : 0 < period) :
++  0 < aligned_wait elapsed period <= period /\
++  elapsed + aligned_wait elapsed period = (elapsed / period + 1) * period /\
++  period - aligned_wait elapsed period = elapsed mod period.
++Proof.
++  unfold aligned_wait.
++  pose proof (Nat.mod_upper_bound elapsed period ltac:(lia)).
++  pose proof (Nat.div_mod elapsed period ltac:(lia)).
++  rewrite Nat.mul_add_distr_r, Nat.mul_1_l, (Nat.mul_comm (elapsed / period)).
++  lia.
++Qed.
++
++Theorem early_target (now last period : nat)
++  (early : now < last) (small : last < now + period) :
++  now + (last + period - (now + period)) = last /\
++  now + (last + period - now) = last + period.
++Proof. lia. Qed.
++
++Print Assumptions next_boundary.
++Print Assumptions early_target.
++
++(* In the early case the adjusted clock is less than one period past last.
++   Include the integer division from presentation_delay and the miss test. *)
++Definition early_prediction (now last period : nat) :=
++  now + (last + ((now + period - last) / period + 1) * period - (now + period)).
++
++Theorem false_miss (now last period : nat)
++  (early : now < last) (small : last < now + period) :
++  early_prediction now last period = last /\
++  last + period - early_prediction now last period > period / 2.
++Proof.
++  unfold early_prediction.
++  rewrite Nat.div_small by lia.
++  pose proof (Nat.div_lt period 2 ltac:(lia) ltac:(lia)).
++  lia.
++Qed.
++Print Assumptions false_miss.
++
++Definition guarded_wait (elapsed period : nat) :=
++  Nat.max (aligned_wait elapsed period) (period / 2).
++
++Theorem guarded_bounds (elapsed period : nat) (hp : 0 < period) :
++  0 < guarded_wait elapsed period /\
++  period / 2 <= guarded_wait elapsed period <= period /\
++  (period / 2 <= aligned_wait elapsed period ->
++    elapsed + guarded_wait elapsed period = (elapsed / period + 1) * period).
++Proof.
++  destruct (next_boundary elapsed period hp) as [bounds [eq savings]].
++  pose proof (Nat.div_lt period 2 ltac:(lia) ltac:(lia)).
++  unfold guarded_wait. lia.
++Qed.
++Print Assumptions guarded_bounds.
+diff --git a/verification/vblank.c b/verification/vblank.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..0208a90a0abb9ed0274a6910989952139a5a13cb
+--- /dev/null
++++ b/verification/vblank.c
+@@ -0,0 +1,47 @@
++// Read-only sample of DRM vblank timestamps at userspace wakeup.
++#include <fcntl.h>
++#include <stdio.h>
++#include <time.h>
++#include <unistd.h>
++#include <stdint.h>
++#include <xf86drm.h>
++#include <xf86drmMode.h>
++
++int main(int argc, char **argv) {
++    if (argc != 2) return 1;
++    int fd = open(argv[1], O_RDONLY | O_CLOEXEC);
++    uint64_t mono = 0;
++    if (fd < 0 || drmGetCap(fd, DRM_CAP_TIMESTAMP_MONOTONIC, &mono) || !mono) {
++        perror("monotonic DRM timestamp unavailable");
++        return 1;
++    }
++    drmModeRes *r = drmModeGetResources(fd);
++    if (!r) { perror("drmModeGetResources"); return 1; }
++    for (int i = 0; i < r->count_crtcs; i++) {
++        drmModeCrtc *c = drmModeGetCrtc(fd, r->crtcs[i]);
++        if (!c) continue;
++        if (c->mode_valid) {
++            int early = 0;
++            int64_t min = INT64_MAX, max = INT64_MIN;
++            for (int j = 0; j < 600; j++) {
++                drmVBlank v = {0};
++                v.request.type = DRM_VBLANK_RELATIVE | (i << DRM_VBLANK_HIGH_CRTC_SHIFT);
++                v.request.sequence = 1;
++                if (drmWaitVBlank(fd, &v)) { perror("drmWaitVBlank"); return 1; }
++                struct timespec now;
++                clock_gettime(CLOCK_MONOTONIC, &now);
++                int64_t ns = (now.tv_sec - v.reply.tval_sec) * 1000000000LL
++                             + now.tv_nsec - v.reply.tval_usec * 1000LL;
++                early += ns < 0;
++                if (ns < min) min = ns;
++                if (ns > max) max = ns;
++            }
++            printf("%s early=%d/600 wake minus timestamp=[%ld,%ld] ns\n",
++                   c->mode.name, early, (long)min, (long)max);
++            fflush(stdout);
++        }
++        drmModeFreeCrtc(c);
++    }
++    drmModeFreeResources(r);
++    close(fd);
++}

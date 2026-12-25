@@ -1,0 +1,110 @@
+diff --git a/scripts/test-settings-focus.sh b/scripts/test-settings-focus.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..d58c781ebc3997bcdfc88b5120734bf9e241a9fc
+--- /dev/null
++++ b/scripts/test-settings-focus.sh
+@@ -0,0 +1,34 @@
++#!/usr/bin/env bash
++# Requires xvfb, xauth and xdotool. Pass a binary path to test another build.
++set -eu
++unset WAYLAND_DISPLAY WAYLAND_SOCKET
++xvfb-run -a bash -s -- "${1:-target/debug/cosmic-term}" <<'TEST'
++set -eu
++tmp=$(mktemp -d)
++export XDG_CONFIG_HOME="$tmp"
++"$1" -e sh -c 'while read -r line; do echo "$line" >> "$1"; done' sh "$tmp/input" &
++pid=$!
++trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true; rm -rf "$tmp"' EXIT
++id=$(timeout 10 xdotool search --sync --onlyvisible --pid "$pid" | head -1)
++xdotool windowfocus --sync "$id"
++sleep .5
++
++check_input() {
++    xdotool type "$1"
++    xdotool key Return
++    for _ in {1..40}; do
++        if grep -qx "$1" "$tmp/input" 2>/dev/null; then return; fi
++        sleep .05
++    done
++    echo "Shell did not receive '$1'" >&2
++    exit 1
++}
++
++check_input before
++xdotool key ctrl+comma
++sleep .5
++xdotool key Escape
++# Wait until the drawer is removed. Typing during the animation can mask the bug.
++sleep .5
++check_input after
++TEST
+diff --git a/src/main.rs b/src/main.rs
+index 48b077dfcf9c0b50798d88190e6b06a62566d070..0c33396d458b5506e7d67a743a34794ccfc3ad0b 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -3766,6 +3766,9 @@ impl App {
+             if let Some(terminal) = tab_model.data::<TerminalHandle>(entity) {
+                 let mut terminal_box = terminal_box(terminal, &self.key_binds)
+                     .id(terminal_id)
++                    // Closing the animated drawer can recreate the widget after
++                    // the focus task has run. Seed only the active pane on creation.
++                    .initially_focused(grid.focused() == pane && !grid.find)
+                     .disabled(
+                         self.core.main_window_id() == Some(grid.id) && self.core.show_context(),
+                     )
+diff --git a/src/terminal_box.rs b/src/terminal_box.rs
+index e6a7c067972b2692273da741891c395139eed82b..5042bf01b2b61b1dc78a714dec78f92e44b8f1e0 100644
+--- a/src/terminal_box.rs
++++ b/src/terminal_box.rs
+@@ -120,6 +120,7 @@ pub struct TerminalBox<'a, Message> {
+     key_binds: &'a HashMap<KeyBind, Action>,
+     sharp_corners: bool,
+     disabled: bool,
++    initially_focused: bool,
+ }
+ 
+ impl<'a, Message> TerminalBox<'a, Message>
+@@ -147,6 +148,7 @@ where
+             on_window_unfocused: None,
+             sharp_corners: false,
+             disabled: false,
++            initially_focused: false,
+         }
+     }
+ 
+@@ -231,6 +233,11 @@ where
+         self
+     }
+ 
++    pub fn initially_focused(mut self, focused: bool) -> Self {
++        self.initially_focused = focused;
++        self
++    }
++
+     pub fn disabled(mut self, disabled: bool) -> Self {
+         self.disabled = disabled;
+         self
+@@ -301,7 +308,7 @@ where
+     }
+ 
+     fn state(&self) -> tree::State {
+-        tree::State::new(State::new())
++        tree::State::new(State::new(self.initially_focused && !self.disabled))
+     }
+ 
+     fn size(&self) -> Size<Length> {
+@@ -1961,12 +1968,12 @@ pub struct State {
+ 
+ impl State {
+     /// Creates a new [`State`].
+-    pub fn new() -> Self {
++    fn new(is_focused: bool) -> Self {
+         Self {
+             modifiers: Modifiers::empty(),
+             click: None,
+             dragging: None,
+-            is_focused: false,
++            is_focused,
+             scroll_pixels: 0.0,
+             scroll_lines: 0.0,
+             scrollbar_rect: Cell::new(Rectangle::default()),

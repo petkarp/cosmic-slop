@@ -1,0 +1,1291 @@
+diff --git a/src/ghostty.c b/src/ghostty.c
+index 03aac95811682d7d7107ca914c8a0a309dc3cfd4..98afd52506c861b03d590b9678783b700333b202 100644
+--- a/src/ghostty.c
++++ b/src/ghostty.c
+@@ -11,6 +11,7 @@ typedef struct {
+     GhosttyKeyEncoder encoder;
+     GhosttyKeyEvent key;
+     GhosttyRenderState state;
++    GhosttyRenderStateRowIterator rows;
+     GhosttyRenderStateImageIterator iter;
+ } Session;
+ 
+@@ -100,6 +101,7 @@ static bool attributes(GhosttyTerminal term, void *ctx, GhosttyDeviceAttributes
+ void ct_free(Session *g) {
+     if (g->key) ghostty_key_event_free(g->key);
+     if (g->encoder) ghostty_key_encoder_free(g->encoder);
++    if (g->rows) ghostty_render_state_row_iterator_free(g->rows);
+     if (g->iter) ghostty_render_state_image_iterator_free(g->iter);
+     if (g->state) ghostty_render_state_free(g->state);
+     if (g->term) ghostty_terminal_free(g->term);
+@@ -126,6 +128,7 @@ Session *ct_new(void *ctx, uint16_t cols, uint16_t rows, size_t history) {
+         ghostty_key_encoder_new(NULL, &g->encoder) ||
+         ghostty_key_event_new(NULL, &g->key) ||
+         ghostty_render_state_new(NULL, &g->state) ||
++        ghostty_render_state_row_iterator_new(NULL, &g->rows) ||
+         ghostty_render_state_image_iterator_new(NULL, &g->iter)) {
+         ct_free(g);
+         return NULL;
+@@ -216,6 +219,23 @@ bool ct_cursor_color(Session *g, GhosttyColorRgb *color) {
+     return !ghostty_terminal_get(g->term, GHOSTTY_TERMINAL_DATA_COLOR_CURSOR, color);
+ }
+ 
++// Caller provides a zeroed byte per viewport row. No overscan is enabled.
++bool ct_dirty_rows(Session *g, uint8_t *dirty, size_t count) {
++    if (count != g->size.rows ||
++        ghostty_render_state_get(g->state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &g->rows))
++        return false;
++    uint16_t y;
++    while (ghostty_render_state_row_iterator_next_dirty(g->rows, &y)) {
++        if (y >= count) return false;
++        dirty[y] = 1;
++    }
++    return true;
++}
++
++bool ct_clean(Session *g) {
++    return !ghostty_render_state_clean(g->state);
++}
++
+ bool ct_frame(Session *g, uint16_t *x, uint16_t *y, unsigned *style) {
+     GhosttyCursorStyle cursor = GHOSTTY_CURSOR_STYLE_BLOCK;
+     bool visible = false;
+diff --git a/src/ghostty.rs b/src/ghostty.rs
+index 06f46e5c8b771f578131a2cca7b0acde70b2c3b7..9e226be3ab56b9ac3363952af517b42adad2eab9 100644
+--- a/src/ghostty.rs
++++ b/src/ghostty.rs
+@@ -14,6 +14,10 @@ use cosmic::iced::core::{
+     renderer::Renderer as _,
+ };
+ use regex::Regex;
++use std::sync::{
++    Arc,
++    atomic::{AtomicBool, Ordering},
++};
+ use std::{
+     collections::HashMap, ffi::c_void, io, ops::RangeInclusive, ptr::NonNull, sync::OnceLock,
+ };
+@@ -71,6 +75,8 @@ unsafe extern "C" {
+     fn ct_scroll(g: Raw, row: usize);
+     fn ct_clear_history(g: Raw);
+     fn ct_colors(g: Raw, colors: *const [u8; 3]);
++    fn ct_dirty_rows(g: Raw, dirty: *mut u8, count: usize) -> bool;
++    fn ct_clean(g: Raw) -> bool;
+     fn ct_frame(g: Raw, x: *mut u16, y: *mut u16, style: *mut u32) -> bool;
+     fn ct_next(g: Raw, p: *mut Placement) -> bool;
+     fn ct_row(g: Raw, row: u32, cells: *mut GridCell, cols: usize, wrap: *mut bool) -> bool;
+@@ -99,7 +105,7 @@ unsafe extern "C" fn ct_event(ctx: Raw, kind: u32, bytes: *const u8, len: usize)
+     });
+ }
+ 
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, PartialEq)]
+ pub struct Cursor {
+     pub point: Point,
+     pub shape: CursorShape,
+@@ -108,6 +114,7 @@ pub struct Cursor {
+ 
+ pub struct Screen {
+     raw: NonNull<c_void>,
++    mouse_tracking: Arc<AtomicBool>,
+     events: Box<EventProxy>,
+     cols: usize,
+     rows: usize,
+@@ -116,6 +123,10 @@ pub struct Screen {
+     pub cursor: Cursor,
+     pub selection: Option<Selection>,
+     cells: Vec<Cell>,
++    refreshed_rows: Vec<u8>,
++    viewport: Option<(usize, usize, bool)>,
++    #[cfg(test)]
++    rows_read: usize,
+     first: i32,
+ }
+ 
+@@ -151,6 +162,7 @@ impl Screen {
+         let mut screen = Self {
+             raw,
+             events,
++            mouse_tracking: Arc::default(),
+             pressed: Default::default(),
+             cols: 0,
+             rows: 0,
+@@ -162,6 +174,10 @@ impl Screen {
+             },
+             selection: None,
+             cells: vec![],
++            refreshed_rows: vec![],
++            viewport: None,
++            #[cfg(test)]
++            rows_read: 0,
+             first: 0,
+         };
+         if !screen.resize(size) {
+@@ -193,6 +209,8 @@ impl Screen {
+         } {
+             return false;
+         }
++        self.viewport = None;
++        self.sync_mouse_tracking();
+         self.cols = cols.into();
+         self.rows = rows.into();
+         true
+@@ -204,6 +222,7 @@ impl Screen {
+             .as_ref()
+             .map(|_| (self.bar().0, self.alternate()));
+         unsafe { ct_write(self.raw.as_ptr(), bytes.as_ptr(), bytes.len()) };
++        self.sync_mouse_tracking();
+         if !self.pressed.is_empty() && !unsafe { ct_kitty_keyboard(self.raw.as_ptr()) } {
+             self.reset_keys();
+         }
+@@ -255,6 +274,20 @@ impl Screen {
+         Some(bytes)
+     }
+ 
++    // Pointer motion can arrive faster than the PTY writer releases the
++    // fair mutex. Publish tracking changes at the end of each VT write so
++    // ordinary hover does not queue behind a whole screen of output.
++    pub fn mouse_tracking(&self) -> Arc<AtomicBool> {
++        self.mouse_tracking.clone()
++    }
++
++    fn sync_mouse_tracking(&self) {
++        let enabled = [1000, 1002, 1003]
++            .into_iter()
++            .any(|mode| unsafe { ct_mode(self.raw.as_ptr(), mode) });
++        self.mouse_tracking.store(enabled, Ordering::Release);
++    }
++
+     pub fn mode(&self) -> TermMode {
+         let mut mode = TermMode::empty();
+         for (code, flag) in [
+@@ -320,7 +353,7 @@ impl Screen {
+         buf
+     }
+ 
+-    fn read_row(&self, row: u32, scratch: &mut [GridCell], cells: &mut Vec<Cell>) {
++    fn read_row(&self, row: u32, scratch: &mut [GridCell], cells: &mut Vec<Cell>) -> bool {
+         let mut wrap = false;
+         if !unsafe {
+             ct_row(
+@@ -332,7 +365,7 @@ impl Screen {
+             )
+         } {
+             cells.resize(cells.len() + self.cols, Cell::default());
+-            return;
++            return false;
+         }
+         for (x, c) in scratch.iter().enumerate() {
+             let mut cell = c.to_cell();
+@@ -372,25 +405,61 @@ impl Screen {
+         if wrap && let Some(last) = cells.last_mut() {
+             last.flags.insert(Flags::WRAPLINE);
+         }
++        true
+     }
+ 
+-    pub fn refresh(&mut self, size: Size) -> Frame {
+-        let (history, offset) = self.bar();
+-        self.first = -(offset as i32);
++    // Report raw cell changes separately from cursor and selection overlays.
++    fn refresh_cells(&mut self, history: usize, offset: usize, valid: bool) {
++        let raw = self.raw.as_ptr();
++        let viewport = (history, offset, self.alternate());
++        let mut dirty = std::mem::take(&mut self.refreshed_rows);
++        dirty.clear();
++        dirty.resize(self.rows, 0);
++        let incremental = valid
++            && self.viewport == Some(viewport)
++            && unsafe { ct_dirty_rows(raw, dirty.as_mut_ptr(), dirty.len()) };
+         let mut cells = std::mem::take(&mut self.cells);
+-        cells.clear();
++        let mut complete = valid;
++        #[cfg(test)]
++        {
++            self.rows_read = 0;
++        }
++        if !incremental {
++            cells.clear();
++            dirty.fill(1);
++        }
+         let mut scratch = vec![GridCell::default(); self.cols];
+-        for i in 0..self.rows {
+-            self.read_row((history - offset + i) as u32, &mut scratch, &mut cells);
++        let mut row = Vec::new();
++        for (i, &flag) in dirty.iter().enumerate() {
++            if flag == 0 {
++                continue;
++            }
++            #[cfg(test)]
++            {
++                self.rows_read += 1;
++            }
++            let index = (history - offset + i) as u32;
++            if incremental {
++                row.clear();
++                complete &= self.read_row(index, &mut scratch, &mut row);
++                cells[i * self.cols..(i + 1) * self.cols].swap_with_slice(&mut row);
++            } else {
++                complete &= self.read_row(index, &mut scratch, &mut cells);
++            }
+         }
++        self.refreshed_rows = dirty;
+         self.cells = cells;
++        self.viewport = (complete && unsafe { ct_clean(raw) }).then_some(viewport);
++    }
++
++    fn begin_frame(&self) -> (bool, Cursor) {
+         let (mut x, mut y, mut style) = (0, 0, 4);
+         let raw = self.raw.as_ptr();
+         let ok = unsafe { ct_frame(raw, &mut x, &mut y, &mut style) };
+         let mut color = [0; 3];
+         let override_color = unsafe { ct_cursor_color(raw, &mut color) };
+         let [r, g, b] = color;
+-        self.cursor = Cursor {
++        let cursor = Cursor {
+             color: override_color.then_some(Rgb { r, g, b }),
+             point: Point::new(Line(y.into()), Column(x.into())),
+             shape: match style {
+@@ -401,6 +470,58 @@ impl Screen {
+                 _ => CursorShape::Hidden,
+             },
+         };
++        (ok, cursor)
++    }
++
++    // A repeated PTY chunk may still move the cursor, scroll, or change
++    // styles. Only suppress a wakeup after comparing the actual viewport.
++    // Leave dirty flags intact on a mismatch for the next GUI refresh.
++    pub fn unchanged_text_frame(&mut self) -> bool {
++        let (history, offset) = self.bar();
++        if self.viewport != Some((history, offset, self.alternate()))
++            || self.selection.is_some()
++            || !self.cache.is_empty()
++        {
++            return false;
++        }
++        let raw = self.raw.as_ptr();
++        let (ok, cursor) = self.begin_frame();
++        if !ok {
++            self.viewport = None;
++            return false;
++        }
++        if cursor != self.cursor || unsafe { ct_next(raw, &mut Placement::default()) } {
++            return false;
++        }
++        let mut dirty = vec![0u8; self.rows];
++        if !unsafe { ct_dirty_rows(raw, dirty.as_mut_ptr(), dirty.len()) }
++            || dirty.iter().filter(|&&b| b != 0).count() > 4
++        {
++            return false;
++        }
++        let mut row = Vec::new();
++        let mut scratch = vec![GridCell::default(); self.cols];
++        for (i, flag) in dirty.into_iter().enumerate() {
++            if flag == 0 {
++                continue;
++            }
++            row.clear();
++            if !self.read_row((history - offset + i) as u32, &mut scratch, &mut row)
++                || row != self.cells[i * self.cols..(i + 1) * self.cols]
++            {
++                return false;
++            }
++        }
++        unsafe { ct_clean(raw) }
++    }
++
++    pub fn refresh(&mut self, size: Size) -> Frame {
++        let (history, offset) = self.bar();
++        self.first = -(offset as i32);
++        let raw = self.raw.as_ptr();
++        let (ok, cursor) = self.begin_frame();
++        self.refresh_cells(history, offset, ok);
++        self.cursor = cursor;
+         if !ok {
+             return Frame::default();
+         }
+@@ -540,10 +661,6 @@ impl GridCell {
+ }
+ 
+ pub type Match = RangeInclusive<Point>;
+-pub struct Indexed<'a> {
+-    pub point: Point,
+-    pub cell: &'a Cell,
+-}
+ pub enum SelectionType {
+     Simple,
+     Semantic,
+@@ -613,14 +730,17 @@ impl LogicalLine {
+ }
+ 
+ impl Screen {
+-    pub fn display_iter(&self) -> impl Iterator<Item = Indexed<'_>> {
+-        self.cells.iter().enumerate().map(|(i, cell)| Indexed {
+-            cell,
+-            point: Point::new(
+-                Line(self.first + (i / self.cols) as i32),
+-                Column(i % self.cols),
+-            ),
+-        })
++    pub fn display_rows(&self) -> impl ExactSizeIterator<Item = (Line, bool, &[Cell])> {
++        self.cells
++            .chunks_exact(self.cols)
++            .enumerate()
++            .map(|(i, cells)| {
++                (
++                    Line(self.first + i as i32),
++                    self.refreshed_rows[i] != 0,
++                    cells,
++                )
++            })
+     }
+ 
+     pub fn cell(&self, p: Point) -> Option<&Cell> {
+@@ -944,6 +1064,155 @@ mod tests {
+         )
+     }
+ 
++    #[test]
++    fn published_mouse_modes_follow_split_writes_and_reset() {
++        let (mut g, _) = session();
++        let tracking = g.mouse_tracking();
++        assert!(!tracking.load(Ordering::Acquire));
++        for mode in [1000, 1002, 1003] {
++            for b in format!("\x1b[?{mode}h").bytes() {
++                g.write(&[b]);
++                assert_eq!(
++                    tracking.load(Ordering::Acquire),
++                    g.mode().intersects(TermMode::MOUSE_MODE)
++                );
++            }
++            assert!(tracking.load(Ordering::Acquire));
++            g.write(format!("\x1b[?{mode}l").as_bytes());
++            assert!(!tracking.load(Ordering::Acquire));
++        }
++        g.write(b"\x1b[?1003h\x1bc");
++        assert!(!tracking.load(Ordering::Acquire));
++    }
++
++    #[test]
++    fn identical_output_is_checked_against_screen_state() {
++        let (mut g, _) = session();
++        assert!(!g.unchanged_text_frame());
++        g.write(b"\r42");
++        g.refresh(SIZE);
++        g.write(b"\r42");
++        assert!(g.unchanged_text_frame());
++        for text in [
++            b"\r43".as_slice(),
++            b"\r\x1b[31m43",
++            b"\r",
++            b"\x1b[?25l",
++            b"\x1b[?1049h",
++        ] {
++            g.write(text);
++            assert!(!g.unchanged_text_frame());
++            verify_refresh(&mut g);
++        }
++    }
++
++    #[test]
++    fn refresh_only_reads_changed_rows() {
++        let (mut g, _) = session();
++        g.refresh(SIZE);
++        assert_eq!(g.rows_read, g.rows);
++        g.refresh(SIZE);
++        assert_eq!(g.rows_read, 0);
++        g.write(b"42");
++        g.refresh(SIZE);
++        assert_eq!(g.rows_read, 1);
++        assert_eq!(g.cells[1].c, '2');
++    }
++
++    fn verify_refresh(g: &mut Screen) {
++        g.refresh(SIZE);
++        let (history, offset) = g.bar();
++        for (i, row) in g.cells.chunks(g.cols).enumerate() {
++            let reference = g.row(history, i as i32 - offset as i32);
++            assert!(row == reference, "cached cells differ on row {i}");
++        }
++    }
++
++    #[test]
++    fn repeated_writes_can_scroll_or_move_the_cursor() {
++        let (mut g, _) = session();
++        for _ in 0..12 {
++            g.write(b"x");
++            assert!(!g.unchanged_text_frame());
++            verify_refresh(&mut g);
++        }
++        // Rotate the scrollback pages and continue updating the viewport.
++        for i in 0..1500 {
++            g.write(format!("\r\n{i}").as_bytes());
++            if i % 100 == 0 || i > 1450 {
++                verify_refresh(&mut g);
++            }
++        }
++        g.write(b"\r\nend");
++        verify_refresh(&mut g);
++        g.write(b"\r\nend");
++        assert!(!g.unchanged_text_frame());
++        verify_refresh(&mut g);
++    }
++
++    #[test]
++    fn cached_viewport_matches_full_reads() {
++        let (mut g, _) = session();
++        for text in [
++            "first\r\nsecond",
++            "\x1b[1;1H\x1b[31m界e\u{301}",
++            "\x1b[0m\x1b[2;1H\x1b]8;;https://example.org\x07link\x1b]8;;\x07",
++            "\x1b[1;1H\x1b[L",
++            "\x1b[2;1H\x1b[M",
++            "\x1b[?1049h",
++            "other",
++            "\x1b[?1049l",
++            "\x1b[2J",
++            "one\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix",
++        ] {
++            g.write(text.as_bytes());
++            verify_refresh(&mut g);
++        }
++        g.scroll_display(TerminalScroll::Top);
++        verify_refresh(&mut g);
++        g.write(b"\r\nmore");
++        verify_refresh(&mut g);
++        g.scroll_display(TerminalScroll::Bottom);
++        verify_refresh(&mut g);
++        g.resize(
++            Size {
++                width: 64,
++                height: 80,
++                ..SIZE
++            }
++            .into(),
++        );
++        verify_refresh(&mut g);
++        g.clear_history();
++        verify_refresh(&mut g);
++    }
++
++    #[test]
++    #[ignore = "local refresh microbenchmark"]
++    fn bench_refresh() {
++        let size = Size {
++            width: 1840,
++            height: 1920,
++            ..SIZE
++        };
++        for force in [true, false] {
++            let (mut g, _) = session();
++            g.resize(size.into());
++            g.refresh(size);
++            let start = std::time::Instant::now();
++            let mut rows = 0;
++            for i in 0..400 {
++                g.write(if i % 2 == 0 { b"\r12" } else { b"\r34" });
++                if force {
++                    g.viewport = None;
++                }
++                std::hint::black_box(g.refresh(size));
++                rows += g.rows_read;
++            }
++            eprintln!("force={force} rows={rows} elapsed={:?}", start.elapsed());
++        }
++    }
++
+     #[test]
+     fn replies_to_split_queries_once() {
+         let (mut g, mut rx) = session();
+diff --git a/src/main.rs b/src/main.rs
+index 0c33396d458b5506e7d67a743a34794ccfc3ad0b..10beee2c80e588bb8837bd2fe6d48cc833dca399 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -45,7 +45,7 @@ use std::{
+     path::PathBuf,
+     process,
+     rc::Rc,
+-    sync::{LazyLock, Mutex, atomic::Ordering},
++    sync::{Arc, LazyLock, Mutex, atomic::Ordering},
+ };
+ use tokio::sync::mpsc;
+ 
+@@ -356,6 +356,22 @@ impl MenuAction for Action {
+     }
+ }
+ 
++// Sending even a no-op application message makes iced redraw every window.
++// Ordinary typing is already handled by TerminalBox. Only forward shortcuts.
++fn needs_key_message(
++    capture: bool,
++    bindings: &[KeyBind],
++    modifiers: Modifiers,
++    physical: &Physical,
++    key: &Key,
++) -> bool {
++    capture
++        || matches!(key, Key::Named(Named::Escape | Named::Copy | Named::Paste))
++        || bindings
++            .iter()
++            .any(|binding| binding.matches(modifiers, key, Some(physical)))
++}
++
+ /// Messages that are used specifically by our [`App`].
+ #[derive(Clone, Debug)]
+ pub enum Message {
+@@ -3609,6 +3625,19 @@ impl Application for App {
+                     _ => None,
+                 }?;
+                 Some(Message::InWindow(id, Box::new(message)))
++            })
++            .with((
++                self.shortcut_capture.is_some(),
++                self.key_binds.keys().cloned().collect::<Arc<[_]>>(),
++            ))
++            .filter_map(|((capture, bindings), message)| {
++                if let Message::InWindow(_, inner) = &message
++                    && let Message::Key(modifiers, physical, key) = inner.as_ref()
++                    && !needs_key_message(capture, &bindings, *modifiers, physical, key)
++                {
++                    return None;
++                }
++                Some(message)
+             }),
+             Subscription::run_with(TypeId::of::<TerminalEventSubscription>(), |_| {
+                 stream::channel(
+@@ -3945,7 +3974,30 @@ fn pane_border(cosmic: &cosmic_theme::Theme, transparent: bool, show: bool) -> i
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{pane_border, pane_divider_color};
++    use super::{
++        Key, KeyBind, Modifiers, Named, Physical, needs_key_message, pane_border,
++        pane_divider_color,
++    };
++
++    #[test]
++    fn typing_filters_only_unbound_keys_outside_shortcut_capture() {
++        let physical = Physical::Code(cosmic::iced::keyboard::key::Code::KeyA);
++        let key = Key::Character("a".into());
++        let send = |capture, bindings: &[KeyBind], key: &Key| {
++            needs_key_message(capture, bindings, Modifiers::empty(), &physical, key)
++        };
++        assert!(!send(false, &[], &key));
++        assert!(send(true, &[], &key));
++        let bindings = [KeyBind {
++            modifiers: vec![],
++            key: key.clone(),
++        }];
++        assert!(send(false, &bindings, &key));
++        assert!(send(false, &bindings, &Key::Character("ф".into())));
++        for named in [Named::Escape, Named::Copy, Named::Paste] {
++            assert!(send(false, &[], &Key::Named(named)));
++        }
++    }
+ 
+     #[test]
+     fn pane_border_is_drawn_only_when_enabled() {
+diff --git a/src/pty.rs b/src/pty.rs
+index 86d9e45a3c66c1c5f09c59cec6e6202dd68fd30f..2d6052af3b77e7ff6097fbcd4e53624c92f51165 100644
+--- a/src/pty.rs
++++ b/src/pty.rs
+@@ -189,6 +189,7 @@ fn run(
+     let mut queue = VecDeque::new();
+     let mut written = 0;
+     let mut buffer = vec![0u8; 65536];
++    let mut previous = Vec::new();
+     let mut deadline: Option<Instant> = None;
+     loop {
+         ready.clear();
+@@ -222,10 +223,20 @@ fn run(
+         };
+         if ready.iter().any(|e| e.key == 0 && e.readable) || (exited && drain) {
+             let mut total = 0;
++            let mut repeated = false;
+             loop {
+                 match pty.master.read(&mut buffer) {
+                     Ok(0) => break,
+                     Ok(n) => {
++                        // Only preflight a repeated, single small read. Never
++                        // skip parsing, including queries and mode changes.
++                        repeated = total == 0 && n <= 4096 && previous == buffer[..n];
++                        if !repeated {
++                            previous.clear();
++                            if total == 0 && n <= 4096 {
++                                previous.extend_from_slice(&buffer[..n]);
++                            }
++                        }
+                         screen.lock().write(&buffer[..n]);
+                         total += n;
+                         if total >= buffer.len() && !(exited && drain) {
+@@ -243,11 +254,13 @@ fn run(
+                 }
+             }
+             if total > 0 {
+-                if screen.lock().synchronized() {
++                let mut term = screen.lock();
++                if term.synchronized() {
+                     deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(150));
+                 } else {
+-                    deadline = None;
+-                    events.send_event(Event::Wakeup);
++                    if deadline.take().is_some() || !repeated || !term.unchanged_text_frame() {
++                        events.send_event(Event::Wakeup);
++                    }
+                 }
+             }
+         }
+diff --git a/src/screen.rs b/src/screen.rs
+index 93ac5ff7aab54b15d7c8aa83bf0fca3cc497fe31..2a3562c900759d1d6c9523ffaf3029191bcb3415 100644
+--- a/src/screen.rs
++++ b/src/screen.rs
+@@ -100,7 +100,7 @@ impl IndexMut<NamedColor> for Colors {
+     }
+ }
+ 
+-#[derive(Clone)]
++#[derive(Clone, PartialEq)]
+ pub struct Cell {
+     pub c: char,
+     pub fg: Color,
+@@ -110,7 +110,7 @@ pub struct Cell {
+     pub extra: Option<Box<Extra>>,
+ }
+ 
+-#[derive(Default, Clone)]
++#[derive(Default, Clone, PartialEq)]
+ pub struct Extra {
+     pub combining: Vec<char>,
+     pub link: Option<Arc<str>>,
+diff --git a/src/terminal.rs b/src/terminal.rs
+index b5c1f8fc51c69337f573369dfbc168c4b250e8cd..50236e21d40a2217d4f7d5ec6a90557147dc8ed1 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -18,6 +18,7 @@ use parking_lot::FairMutex;
+ use regex::Regex as RegexSearch;
+ use std::{
+     borrow::Cow,
++    cell::OnceCell,
+     collections::HashMap,
+     fs, io, mem,
+     path::PathBuf,
+@@ -350,12 +351,13 @@ pub struct Terminal {
+     pub profile_id_opt: Option<ProfileId>,
+     pub tab_title_override: Option<String>,
+     pub term: Arc<FairMutex<Screen>>,
+-    pub url_regex_search: RegexSearch,
+-    pub regex_matches: Vec<Match>,
++    url_regex_search: RegexSearch,
++    regex_matches: OnceCell<Vec<Match>>,
+     pub active_regex_match: Option<Match>,
+     pub active_hyperlink_id: Option<String>,
+     bold_font_weight: Weight,
+     buffer: Arc<Buffer>,
++    cached_cursor_line: Option<Line>,
+     is_focused: bool,
+     colors: Colors,
+     default_attrs: Attrs<'static>,
+@@ -363,6 +365,7 @@ pub struct Terminal {
+     mouse_reporter: MouseReporter,
+     notifier: Notifier,
+     wakeup_pending: Arc<AtomicBool>,
++    mouse_tracking: Arc<AtomicBool>,
+     search_regex_opt: Option<RegexSearch>,
+     search_value: String,
+     shell_pid: Option<u32>,
+@@ -437,15 +440,17 @@ impl Terminal {
+         )?));
+         let pty = tty::open(&options, size.into())?;
+         let shell_pid = Some(pty.child.id());
++        let mouse_tracking = term.lock().mouse_tracking();
+         let notifier = crate::pty::spawn(pty, term.clone(), event_proxy, options.drain_on_exit)?;
+         Ok(Self {
+             graphics: Frame::default(),
+             active_regex_match: None,
+             active_hyperlink_id: None,
+             url_regex_search: url_regex_search(),
+-            regex_matches: Vec::new(),
++            regex_matches: OnceCell::new(),
+             bold_font_weight: Weight(bold_font_weight),
+             buffer: Arc::new(buffer),
++            cached_cursor_line: None,
+             colors,
+             context_menu: None,
+             default_attrs,
+@@ -455,6 +460,7 @@ impl Terminal {
+             needs_update: true,
+             notifier,
+             wakeup_pending,
++            mouse_tracking,
+             profile_id_opt,
+             search_regex_opt: None,
+             search_value: String::new(),
+@@ -529,6 +535,10 @@ impl Terminal {
+         self.with_buffer_mut(|buffer| buffer.set_redraw(redraw));
+     }
+ 
++    pub fn mouse_tracking(&self) -> bool {
++        self.mouse_tracking.load(Ordering::Acquire)
++    }
++
+     pub fn ack_wakeup(&self) {
+         self.wakeup_pending.store(false, Ordering::Release)
+     }
+@@ -712,6 +722,9 @@ impl Terminal {
+         // WINDOW_BG changes
+         let default_colors_updated = self.update_default_colors(config);
+ 
++        if update || default_colors_updated {
++            self.cached_cursor_line = None;
++        }
+         if update_cell_size {
+             self.update_cell_size();
+         } else if update || default_colors_updated {
+@@ -729,6 +742,7 @@ impl Terminal {
+         let updated = new_default_metadata != self.metadata_set[curr_metada_idx];
+ 
+         if updated {
++            self.cached_cursor_line = None;
+             self.metadata_set.clear();
+             let (default_metadata_idx, _) = self.metadata_set.insert_full(new_default_metadata);
+ 
+@@ -744,6 +758,7 @@ impl Terminal {
+     }
+ 
+     pub fn update_cell_size(&mut self) {
++        self.cached_cursor_line = None;
+         let default_attrs = self.default_attrs.clone();
+         let (cell_width, cell_height) = {
+             let mut font_system = font_system().write().unwrap();
+@@ -771,6 +786,13 @@ impl Terminal {
+         self.update();
+     }
+ 
++    pub fn update_if_needed(&mut self) {
++        if self.needs_update {
++            self.update();
++            self.needs_update = false;
++        }
++    }
++
+     pub fn update(&mut self) -> bool {
+         self.ack_wakeup();
+         // LEFT‑TO‑RIGHT ISOLATE character.
+@@ -781,96 +803,112 @@ impl Terminal {
+ 
+         let instant = Instant::now();
+ 
+-        // Only keep default
+-        self.metadata_set.truncate(1);
+-
+-        //TODO: is redraw needed after all events?
+-        //TODO: use LineDamageBounds
+         {
+             let buffer = Arc::make_mut(&mut self.buffer);
+-
+-            let mut line_i = 0;
+-            let mut last_point = None;
+-            let mut text = String::from(LRI);
++            let mut term = self.term.lock();
++            self.graphics = term.refresh(self.size);
++            self.regex_matches.take();
++            let selection = term.selected();
++            let overlays = selection.is_some()
++                || self.active_regex_match.is_some()
++                || self.active_hyperlink_id.is_some();
++            let rows = term.display_rows().len();
++            // Reused lines reference metadata by index. Compact only when rebuilding
++            // all lines, including after a true-color workload grows the palette.
++            let previous = self.cached_cursor_line;
++            let rebuild = previous.is_none()
++                || overlays
++                || buffer.lines.len() != rows
++                || self.metadata_set.len() > 4096;
++            if rebuild {
++                self.metadata_set.truncate(1);
++            }
++            self.cached_cursor_line = (!overlays).then_some(term.cursor.point.line);
++            let mut text = String::new();
+             let mut attrs_list = AttrsList::new(&self.default_attrs);
+-            {
+-                let mut term = self.term.lock();
+-                self.graphics = term.refresh(self.size);
+-                self.regex_matches = term.urls(&self.url_regex_search);
+-                let selection = term.selected();
+-                for indexed in term.display_iter() {
+-                    if indexed.point.line != last_point.unwrap_or(indexed.point).line {
+-                        while line_i >= buffer.lines.len() {
+-                            buffer.lines.push(BufferLine::new(
+-                                "",
+-                                LineEnding::default(),
+-                                AttrsList::new(&self.default_attrs),
+-                                Shaping::Advanced,
+-                            ));
+-                            buffer.set_redraw(true);
+-                        }
+-
+-                        if buffer.lines[line_i].set_text(
+-                            text.clone(),
+-                            LineEnding::default(),
+-                            attrs_list.clone(),
+-                        ) {
+-                            buffer.set_redraw(true);
+-                        }
+-                        line_i += 1;
+-
+-                        text.clear();
+-                        text.push(LRI);
+-                        attrs_list.clear_spans();
+-                    }
+-                    //TODO: use indexed.point.column?
+-
++            for (line_i, (line, dirty, cells)) in term.display_rows().enumerate() {
++                if !rebuild && !dirty && Some(line) != previous && line != term.cursor.point.line {
++                    continue;
++                }
++                text.clear();
++                text.push(LRI);
++                attrs_list.clear_spans();
++                // Default padding is already painted by the widget background.
++                // Keep the grid intact for mouse hit testing, copying and search.
++                let cells = if overlays {
++                    cells
++                } else {
++                    let end = cells
++                        .iter()
++                        .rposition(|c| *c != crate::screen::Cell::default())
++                        .map_or(0, |i| i + 1);
++                    let cursor_end = if line == term.cursor.point.line
++                        && self.is_focused
++                        && term.cursor.shape == CursorShape::Block
++                    {
++                        term.cursor.point.column.0 + 1
++                    } else {
++                        0
++                    };
++                    &cells[..end.max(cursor_end).min(cells.len())]
++                };
++                for (column, cell) in cells.iter().enumerate() {
++                    let point = Point::new(line, Column(column));
+                     //TODO: skip leading spacer?
+-                    if indexed.cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
++                    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                         // Skip wide spacers (cells after wide characters)
+                         continue;
+                     }
+ 
+                     let start = text.len();
+-                    text.push(match indexed.cell.c {
++                    text.push(match cell.c {
+                         '\t' => ' ',
+                         c => c,
+                     });
+-                    if let Some(zerowidth) = indexed.cell.zerowidth() {
++                    if let Some(zerowidth) = cell.zerowidth() {
+                         for &c in zerowidth {
+                             text.push(c);
+                         }
+                     }
+-                    let end = text.len();
+-
++                    // Plain text already inherits these attributes from the line.
++                    // Avoid resolving colors and interning identical metadata per cell.
++                    if !overlays
++                        && point != term.cursor.point
++                        && cell.flags.is_empty()
++                        && cell.fg == Color::Named(NamedColor::Foreground)
++                        && cell.bg == Color::Named(NamedColor::Background)
++                        && cell.underline.is_none()
++                    {
++                        continue;
++                    }
+                     let mut attrs = self.default_attrs.clone();
+ 
+-                    let cell_fg = if indexed.cell.flags.contains(Flags::DIM) {
+-                        as_dim(indexed.cell.fg)
+-                    } else if self.use_bright_bold && indexed.cell.flags.contains(Flags::BOLD) {
+-                        as_bright(indexed.cell.fg)
++                    let cell_fg = if cell.flags.contains(Flags::DIM) {
++                        as_dim(cell.fg)
++                    } else if self.use_bright_bold && cell.flags.contains(Flags::BOLD) {
++                        as_bright(cell.fg)
+                     } else {
+-                        indexed.cell.fg
++                        cell.fg
+                     };
+ 
+-                    let (mut fg, mut bg) = if indexed.cell.flags.contains(Flags::INVERSE) {
++                    let (mut fg, mut bg) = if cell.flags.contains(Flags::INVERSE) {
+                         (
+-                            convert_color(&self.colors, indexed.cell.bg),
++                            convert_color(&self.colors, cell.bg),
+                             convert_color(&self.colors, cell_fg),
+                         )
+                     } else {
+                         (
+                             convert_color(&self.colors, cell_fg),
+-                            convert_color(&self.colors, indexed.cell.bg),
++                            convert_color(&self.colors, cell.bg),
+                         )
+                     };
+ 
+-                    if indexed.cell.flags.contains(Flags::HIDDEN) {
++                    if cell.flags.contains(Flags::HIDDEN) {
+                         fg = bg;
+                     }
+ 
+                     // Change color if cursor
+-                    if indexed.point == term.cursor.point
++                    if point == term.cursor.point
+                         && term.cursor.shape == CursorShape::Block
+                         && self.is_focused
+                     {
+@@ -902,7 +940,7 @@ impl Terminal {
+                     // Change color if selected
+                     if selection
+                         .as_ref()
+-                        .is_some_and(|range| range.contains(&indexed.point))
++                        .is_some_and(|range| range.contains(&point))
+                     {
+                         mem::swap(&mut fg, &mut bg);
+                     }
+@@ -910,35 +948,29 @@ impl Terminal {
+                     // Convert foreground to linear
+                     attrs = attrs.color(fg);
+ 
+-                    let underline_color = indexed
+-                        .cell
++                    let underline_color = cell
+                         .underline
+                         .map(|c| convert_color(&self.colors, c))
+                         .unwrap_or(fg);
+ 
+-                    let mut flags = indexed.cell.flags;
++                    let mut flags = cell.flags;
+ 
+                     if let Some(active_match) = &self.active_regex_match
+-                        && active_match.contains(&indexed.point)
++                        && active_match.contains(&point)
+                     {
+                         flags |= Flags::UNDERLINE;
+                     }
+                     if let Some(active_id) = &self.active_hyperlink_id {
+-                        let mut matches_active = indexed
+-                            .cell
+-                            .hyperlink()
+-                            .is_some_and(|link| link == active_id);
++                        let mut matches_active =
++                            cell.hyperlink().is_some_and(|link| link == active_id);
+                         if !matches_active
+-                            && indexed.cell.flags.intersects(
++                            && cell.flags.intersects(
+                                 Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+                             )
+-                            && indexed.point.column.0 > 0
++                            && point.column.0 > 0
+                         {
+                             matches_active = term
+-                                .cell(Point::new(
+-                                    indexed.point.line,
+-                                    Column(indexed.point.column.0 - 1),
+-                                ))
++                                .cell(Point::new(point.line, Column(point.column.0 - 1)))
+                                 .and_then(|cell| cell.hyperlink())
+                                 .is_some_and(|link| link == active_id);
+                         }
+@@ -954,42 +986,36 @@ impl Terminal {
+                     attrs = attrs.metadata(meta_idx);
+ 
+                     //TODO: more flags
+-                    if indexed.cell.flags.contains(Flags::BOLD) {
++                    if cell.flags.contains(Flags::BOLD) {
+                         attrs = attrs.weight(self.bold_font_weight);
+-                    } else if indexed.cell.flags.contains(Flags::DIM) {
++                    } else if cell.flags.contains(Flags::DIM) {
+                         // if DIM and !BOLD
+                         attrs = attrs.weight(self.dim_font_weight);
+                     }
+-                    if indexed.cell.flags.contains(Flags::ITALIC) {
++                    if cell.flags.contains(Flags::ITALIC) {
+                         //TODO: automatically use fake italic
+                         attrs = attrs.cache_key_flags(CacheKeyFlags::FAKE_ITALIC);
+                     }
+                     if attrs != attrs_list.defaults() {
+-                        attrs_list.add_span(start..end, &attrs);
++                        attrs_list.add_span(start..text.len(), &attrs);
+                     }
+-
+-                    last_point = Some(indexed.point);
++                }
++                if line_i == buffer.lines.len() {
++                    buffer.lines.push(BufferLine::new(
++                        "",
++                        LineEnding::default(),
++                        AttrsList::new(&self.default_attrs),
++                        Shaping::Advanced,
++                    ));
++                    buffer.set_redraw(true);
++                }
++                if buffer.lines[line_i].set_text(&text, LineEnding::default(), attrs_list.clone()) {
++                    buffer.set_redraw(true);
+                 }
+             }
+-
+-            //TODO: do not repeat!
+-            while line_i >= buffer.lines.len() {
+-                buffer.lines.push(BufferLine::new(
+-                    "",
+-                    LineEnding::default(),
+-                    AttrsList::new(&self.default_attrs),
+-                    Shaping::Advanced,
+-                ));
+-                buffer.set_redraw(true);
+-            }
+-
+-            if buffer.lines[line_i].set_text(text, LineEnding::default(), attrs_list) {
+-                buffer.set_redraw(true);
+-            }
+-            line_i += 1;
+-
+-            if buffer.lines.len() != line_i {
+-                buffer.lines.truncate(line_i);
++            drop(term);
++            if buffer.lines.len() > rows {
++                buffer.lines.truncate(rows);
+                 buffer.set_redraw(true);
+             }
+ 
+@@ -1006,6 +1032,16 @@ impl Terminal {
+         self.buffer.redraw()
+     }
+ 
++    // Most frames have no link interaction. Resolve URLs on the first hit
++    // test for this viewport and share the result across mouse events.
++    pub fn url_at(&self, location: Point) -> Option<Match> {
++        self.regex_matches
++            .get_or_init(|| self.term.lock().urls(&self.url_regex_search))
++            .iter()
++            .find(|bounds| bounds.contains(&location))
++            .cloned()
++    }
++
+     pub fn viewport_to_point(&self, point: Point<usize>) -> Point {
+         let term = self.term.lock();
+         Point::new(Line(point.line as i32 - term.bar().1 as i32), point.column)
+@@ -1094,6 +1130,78 @@ mod tests {
+     use super::*;
+     use cosmic::iced::window;
+ 
++    #[test]
++    fn incremental_lines_match_a_full_rebuild() {
++        let (tx, _rx) = mpsc::unbounded_channel();
++        let mut t = Terminal::new(
++            1,
++            tx,
++            Options {
++                shell: Some(tty::Shell::new(
++                    "/bin/sh".into(),
++                    vec!["-c".into(), "read -r line".into()],
++                )),
++                ..Default::default()
++            },
++            &AppConfig::default(),
++            Colors::default(),
++            None,
++            None,
++        )
++        .unwrap();
++        t.resize(400, 180);
++        let snapshot = |t: &Terminal| {
++            t.buffer
++                .lines
++                .iter()
++                .map(|line| {
++                    line.text()
++                        .char_indices()
++                        .map(|(i, c)| {
++                            let a = line.attrs_list().get_span(i);
++                            (c, a.color_opt, t.metadata_set[a.metadata].clone())
++                        })
++                        .collect::<Vec<_>>()
++                })
++                .collect::<Vec<_>>()
++        };
++        for input in [
++            "\x1b[H\x1b[41mred   \x1b[0m\x1b[3;9H",
++            "\x1b[2;3H猫e\u{301}",
++            "\x1b[4;1H\x1b[44mblue\x1b[0m",
++            "\x1b[1;1H\x1b[2K",
++            "\x1b[4;11H",
++            "\x1b[?25l",
++            "\x1b[2J",
++        ] {
++            t.term.lock().write(input.as_bytes());
++            t.update();
++            let partial = snapshot(&t);
++            if input.starts_with("\x1b[H") {
++                assert!(t.buffer.lines[0].text().ends_with("red   "));
++                assert!(t.buffer.lines[2].text().ends_with("         "));
++            }
++            t.cached_cursor_line = None;
++            t.update();
++            assert_eq!(snapshot(&t), partial, "{input:?}");
++        }
++        let start = Point::new(Line(0), Column(0));
++        t.term.lock().write(b"\x1b[Hhttps://example.org");
++        t.update();
++        assert!(t.regex_matches.get().is_none());
++        assert!(t.url_at(start).is_some());
++        t.select_all();
++        t.term.lock().selection = None;
++        t.update();
++        let cleared = snapshot(&t);
++        t.cached_cursor_line = None;
++        t.update();
++        assert_eq!(snapshot(&t), cleared);
++        t.term.lock().write(b"\x1b[2J");
++        t.update();
++        assert!(t.url_at(start).is_none());
++    }
++
+     #[test]
+     fn closing_a_background_pane_keeps_the_focused_session() {
+         let mut grid = TerminalPaneGrid::new(window::Id::unique());
+diff --git a/src/terminal_box.rs b/src/terminal_box.rs
+index 5042bf01b2b61b1dc78a714dec78f92e44b8f1e0..7f8cd8f69ba18cf06b0cd3147123c10a20b871c8 100644
+--- a/src/terminal_box.rs
++++ b/src/terminal_box.rs
+@@ -323,30 +323,9 @@ where
+     ) -> layout::Node {
+         let limits = limits.width(Length::Fill).height(Length::Fill);
+ 
+-        let mut terminal = self.terminal.lock().unwrap();
+-
+-        //TODO: set size?
+-
+-        // Update if needed
+-        if terminal.needs_update {
+-            terminal.update();
+-            terminal.needs_update = false;
+-        }
+-
+-        // Calculate layout lines
+-        terminal.with_buffer(|buffer| {
+-            let mut layout_lines = 0;
+-            for line in &buffer.lines {
+-                if let Some(layout) = line.layout_opt() {
+-                    layout_lines += layout.len()
+-                }
+-            }
+-
+-            let height = layout_lines as f32 * buffer.metrics().line_height;
+-            let size = Size::new(limits.max().width, height);
+-
+-            layout::Node::new(limits.resolve(Length::Fill, Length::Fill, size))
+-        })
++        // A terminal fills its pane. Defer PTY refresh and wakeup acknowledgement
++        // until redraw so repeated layout passes cannot starve presentation.
++        layout::Node::new(limits.resolve(Length::Fill, Length::Fill, Size::ZERO))
+     }
+ 
+     fn operate(
+@@ -480,11 +459,8 @@ where
+         // Ensure terminal is the right size
+         terminal.resize(view_w as u32, view_h as u32);
+ 
+-        // Update if needed
+-        if terminal.needs_update {
+-            terminal.update();
+-            terminal.needs_update = false;
+-        }
++        // A resize or an inactive widget can still need a refresh after RedrawRequested.
++        terminal.update_if_needed();
+ 
+         // Render default background
+         {
+@@ -944,8 +920,9 @@ where
+             }
+         }
+ 
+-        let is_app_cursor = terminal.term.lock().mode().contains(TermMode::APP_CURSOR);
+-        let is_mouse_mode = terminal.term.lock().mode().intersects(TermMode::MOUSE_MODE);
++        let is_app_cursor = matches!(event, Event::Keyboard(_))
++            && terminal.term.lock().mode().contains(TermMode::APP_CURSOR);
++        let is_mouse_mode = terminal.mouse_tracking();
+         match event {
+             Event::Window(event) => match event {
+                 cosmic::iced::window::Event::Focused => {
+@@ -974,6 +951,8 @@ where
+                             shell.request_redraw();
+                         }
+                     }
++                    // Refresh once per frame before computing the IME cursor rectangle.
++                    terminal.update_if_needed();
+                     shell.request_input_method(&self.input_method(state, layout, &terminal));
+                 }
+                 cosmic::iced::window::Event::Unfocused => {
+@@ -1490,15 +1469,15 @@ where
+                         //TODO: better calculation of position
+                         let col = x / terminal.size().cell_width;
+                         let row = y / terminal.size().cell_height;
+-                        let location = terminal.viewport_to_point(TermPoint::new(
+-                            row as usize,
+-                            TermColumn(col as usize),
+-                        ));
+-                        update_active_regex_match(
+-                            &mut terminal,
+-                            Some(location),
+-                            Some(&state.modifiers),
+-                        );
++                        // Without Ctrl only stale highlights need clearing.
++                        // Translating a cell into scrollback locks the busy PTY.
++                        let location = state.modifiers.contains(Modifiers::CTRL).then(|| {
++                            terminal.viewport_to_point(TermPoint::new(
++                                row as usize,
++                                TermColumn(col as usize),
++                            ))
++                        });
++                        update_active_regex_match(&mut terminal, location, Some(&state.modifiers));
+                         Some((col, row))
+                     } else {
+                         None
+@@ -1641,11 +1620,7 @@ fn get_hyperlink(
+     if let Some(link) = osc8_hyperlink_at(terminal, location) {
+         return Some(link);
+     }
+-    if let Some(match_) = terminal
+-        .regex_matches
+-        .iter()
+-        .find(|bounds| bounds.contains(&location))
+-    {
++    if let Some(match_) = terminal.url_at(location) {
+         let term = terminal.term.lock();
+         Some(term.bounds_to_string(*match_.start(), *match_.end()))
+     } else {
+@@ -1733,22 +1708,9 @@ fn update_active_regex_match(
+         terminal.active_hyperlink_id = None;
+         terminal.needs_update = true;
+     }
+-    if let Some(match_) = terminal
+-        .regex_matches
+-        .iter()
+-        .find(|bounds| bounds.contains(&location))
+-    {
+-        'update: {
+-            if let Some(active_match) = &terminal.active_regex_match
+-                && active_match == match_
+-            {
+-                break 'update;
+-            }
+-            terminal.active_regex_match = Some(match_.clone());
+-            terminal.needs_update = true;
+-        }
+-    } else if terminal.active_regex_match.is_some() {
+-        terminal.active_regex_match = None;
++    let next_match = terminal.url_at(location);
++    if terminal.active_regex_match != next_match {
++        terminal.active_regex_match = next_match;
+         terminal.needs_update = true;
+     }
+ }
